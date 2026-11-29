@@ -19,6 +19,7 @@ const tooltipRef = useTemplateRef<HTMLElement>('tooltip')
 const contentRef = useTemplateRef<HTMLElement>('content')
 const placement = ref<'top' | 'bottom'>('top')
 const tooltipStyle = ref({ top: '0px', left: '0px', maxHeight: 'none' })
+const arrowLeft = ref('50%')
 
 const VIEWPORT_PADDING = 8
 const TRIGGER_GAP = 8
@@ -111,7 +112,7 @@ function updatePosition() {
   // 定位外层保留箭头与悬停桥；只让内容容器滚动，并以其自然内容高度计算总高。
   const chromeHeight = Math.max(0, tooltip.offsetHeight - content.offsetHeight)
   const height = content.scrollHeight + chromeHeight
-  const viewportWidth = window.innerWidth
+  const viewportWidth = document.documentElement.clientWidth || window.innerWidth
   const viewportHeight = window.innerHeight
   const center = rect.left + rect.width / 2
   const minCenter = VIEWPORT_PADDING + width / 2
@@ -119,6 +120,8 @@ function updatePosition() {
   const left = minCenter <= maxCenter
     ? Math.min(Math.max(center, minCenter), maxCenter)
     : viewportWidth / 2
+  // 提示框贴近视口边缘时，箭头仍对准触发图标的中心。
+  arrowLeft.value = `${center - left + width / 2}px`
 
   const above = Math.max(0, rect.top - TRIGGER_GAP - VIEWPORT_PADDING)
   const below = Math.max(0, viewportHeight - rect.bottom - TRIGGER_GAP - VIEWPORT_PADDING)
@@ -184,7 +187,7 @@ onBeforeUnmount(() => {
         v-show="show"
         role="tooltip"
         :class="[
-          'fixed z-[99999] max-w-[calc(100vw-1rem)] rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 selection:bg-primary-200 selection:text-gray-900 before:absolute before:inset-x-0 before:h-3 dark:bg-gray-800 dark:selection:bg-primary-200 dark:selection:text-gray-900',
+          'fixed z-[99999] max-w-[calc(100%-1rem)] rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 selection:bg-primary-200 selection:text-gray-900 before:absolute before:inset-x-0 before:h-3 dark:bg-gray-800 dark:selection:bg-primary-200 dark:selection:text-gray-900',
           props.widthClass,
           placement === 'top'
             ? '-translate-x-1/2 -translate-y-full before:top-full'
@@ -215,8 +218,9 @@ onBeforeUnmount(() => {
           <slot>{{ content }}</slot>
         </div>
         <div
-          class="absolute left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-gray-900 dark:bg-gray-800"
+          class="absolute h-2 w-2 -translate-x-1/2 rotate-45 bg-gray-900 dark:bg-gray-800"
           :class="placement === 'top' ? '-bottom-1' : '-top-1'"
+          :style="{ left: arrowLeft }"
         ></div>
       </div>
     </Teleport>

@@ -239,6 +239,23 @@ describe('HelpTooltip', () => {
     expect(tooltip.querySelector('.-top-1')).not.toBeNull()
   })
 
+  it('keeps the tooltip in a narrow viewport and aligns the arrow with the trigger', async () => {
+    setViewport(390, 600)
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(375)
+    const wrapper = mount(HelpTooltip, { attachTo: document.body, props: { content: 'edge details' } })
+    const trigger = wrapper.get('.group')
+    const tooltip = getTooltipElement()
+    mockRect(trigger.element, { top: 40, bottom: 56, left: 343, width: 16, height: 16 })
+    mockTooltipSize(tooltip, 256, 80)
+
+    await trigger.trigger('mouseenter')
+    await nextTick()
+
+    expect(tooltip.style.left).toBe('239px')
+    expect(tooltip.style.top).toBe('64px')
+    expect(tooltip.querySelector<HTMLElement>('.-top-1')?.style.left).toBe('240px')
+  })
+
   it('limits readable height to the larger available side when neither side fits', async () => {
     setViewport(390, 600)
     const wrapper = mount(HelpTooltip, { attachTo: document.body, props: { content: 'scrollable details' } })

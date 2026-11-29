@@ -97,7 +97,7 @@
       </div>
     </div>
 
-    <!-- Performance (RPM/TPM) -->
+    <!-- Performance -->
     <div class="card p-4">
       <div class="flex items-center gap-3">
         <div class="rounded-lg bg-violet-100 p-2 dark:bg-violet-900/30">
@@ -115,6 +115,21 @@
           </div>
         </div>
       </div>
+      <dl
+        v-if="showUploadRate"
+        class="mt-3 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 border-t border-gray-100 pt-2 dark:border-dark-700"
+        :title="t('requestThrottle.liveRateHint')"
+      >
+        <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('requestThrottle.liveRate') }}</dt>
+        <dd
+          class="whitespace-nowrap text-sm font-semibold tabular-nums text-violet-600 dark:text-violet-400"
+          :aria-label="uploadMbps == null ? t('requestThrottle.liveRateUnavailable') : undefined"
+          :title="uploadMbps == null ? t('requestThrottle.liveRateUnavailable') : undefined"
+          data-testid="live-upload-rate"
+        >
+          {{ formatUploadMbps(uploadMbps) }}
+        </dd>
+      </dl>
     </div>
 
     <!-- Avg Response Time -->
@@ -228,6 +243,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
+import { formatUploadMbps } from '@/utils/traffic'
 import type { PlatformDashboardStats, UserDashboardStats as UserStatsType } from '@/api/usage'
 import type { PlatformQuotaItem } from '@/types'
 
@@ -246,6 +262,8 @@ const props = defineProps<{
   balance: number
   isSimple: boolean
   platformQuotas?: PlatformQuotaItem[] | null
+  showUploadRate: boolean
+  uploadMbps?: number | null
 }>()
 const { t } = useI18n()
 

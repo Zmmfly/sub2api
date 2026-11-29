@@ -26,6 +26,7 @@ type scopedUserResponses struct {
 func scopedUserFixture() *service.User {
 	return &service.User{
 		ID: 7, Email: "user@example.com", Username: "测试用户", Role: "user", Status: "active",
+		RequestUploadMbps: 6, UserUploadMbps: 14,
 		Balance: 123, FrozenBalance: 12, TotalRecharged: 456, Notes: "内部敏感备注",
 		AllowedGroups: []int64{3}, RestrictPublicGroups: true, GroupRates: map[int64]float64{3: 0.8},
 		APIKeys: []service.APIKey{{ID: 8, Key: "绝不返回的用户密钥"}},
@@ -115,10 +116,28 @@ func TestScopedAdminUserResponsesRequireIndependentPermissions(t *testing.T) {
 					for _, field := range []string{"allowed_groups", "restrict_public_groups", "group_rates"} {
 						require.Equal(t, tc.name == "同时授权分组", data[field] != nil, field)
 					}
+					if balanceWrite {
+						require.NotContains(t, data, "request_upload_mbps")
+						require.NotContains(t, data, "user_upload_mbps")
+					} else {
+						require.JSONEq(t, "6", string(data["request_upload_mbps"]))
+						require.JSONEq(t, "14", string(data["user_upload_mbps"]))
+					}
 					require.Equal(t, !balanceWrite, data["email"] != nil)
 					require.NotContains(t, w.Body.String(), "daily_usage_usd")
 					require.NotContains(t, w.Body.String(), "内部定价分组")
 				})
+			}
+			for _, write := range []struct{ method, path, body string }{
+				{"PUT", "/users/7", `{"request_upload_mbps":40}`},
+				{"POST", "/users/batch-limits", `{"user_ids":[7],"user_upload_mbps":80}`},
+			} {
+				req := httptest.NewRequest(write.method, "/api/v1/admin"+write.path, strings.NewReader(write.body))
+				req.Header.Set("x-api-key", key)
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, req)
+				require.Equal(t, 403, w.Code, write.path)
 			}
 			if tc.name == "仅用户资料" {
 				for _, path := range []string{"/users/7/subscriptions", "/users/7/api-keys"} {

@@ -126,8 +126,10 @@ func ToUserErrorRequest(e *OpsErrorLog) *UserErrorRequest {
 // 仍严禁任何内部/敏感字段。
 type UserErrorRequestDetail struct {
 	UserErrorRequest
-	ErrorBody          string `json:"error_body"`
-	UpstreamStatusCode *int   `json:"upstream_status_code,omitempty"`
+	ErrorBody           string `json:"error_body"`
+	UpstreamStatusCode  *int   `json:"upstream_status_code,omitempty"`
+	UploadBytesRead     *int64 `json:"upload_bytes_read,omitempty"`
+	UploadContentLength *int64 `json:"upload_content_length,omitempty"`
 }
 
 // ToUserErrorRequestDetail 把内部 OpsErrorLogDetail 裁剪为用户安全详情视图。
@@ -137,8 +139,10 @@ func ToUserErrorRequestDetail(e *OpsErrorLogDetail) *UserErrorRequestDetail {
 	}
 	base := ToUserErrorRequest(&e.OpsErrorLog)
 	return &UserErrorRequestDetail{
-		UserErrorRequest:   *base,
-		ErrorBody:          e.ErrorBody,
-		UpstreamStatusCode: e.UpstreamStatusCode,
+		UserErrorRequest:    *base,
+		ErrorBody:           e.ErrorBody,
+		UpstreamStatusCode:  e.UpstreamStatusCode,
+		UploadBytesRead:     e.UploadBytesRead,
+		UploadContentLength: e.UploadContentLength,
 	}
 }

@@ -2,6 +2,7 @@
 package middleware
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"strings"
@@ -161,6 +162,7 @@ func validateAdminAPIKey(
 	c.Set(string(ContextKeyUserRole), admin.Role)
 	c.Set(ContextKeyAuthEmail, admin.Email)
 	c.Set("auth_method", "admin_api_key")
+	installAdminUploadThrottle(c, admin, userService)
 	return true
 }
 
@@ -185,7 +187,7 @@ func validateJWTForAdmin(
 	}
 
 	// 从数据库获取用户
-	user, err := userService.GetByID(c.Request.Context(), claims.UserID)
+	user, err := userService.GetUserForPanelAuth(c.Request.Context(), claims.UserID)
 	if err != nil {
 		if errors.Is(err, service.ErrUserNotFound) {
 			AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
@@ -226,6 +228,7 @@ func validateJWTForAdmin(
 	c.Set(ContextKeyAuthEmail, user.Email)
 	c.Set(ContextKeySessionID, claims.SessionID)
 	c.Set("auth_method", "jwt")
+	installAdminUploadThrottle(c, user, userService)
 
 	return true
 }
@@ -243,7 +246,7 @@ func authenticateScopedAdminRequest(c *gin.Context, key string, settings *servic
 		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
 		return
 	}
-	user, err := users.GetByID(c.Request.Context(), item.CreatedBy)
+	user, err := users.GetUserForPanelAuth(c.Request.Context(), item.CreatedBy)
 	if err != nil || user == nil || !user.IsActive() || !user.IsAdmin() {
 		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
 		return
@@ -260,8 +263,17 @@ func authenticateScopedAdminRequest(c *gin.Context, key string, settings *servic
 		AbortWithError(c, 403, "FORBIDDEN", "管理密钥未获此操作权限")
 		return
 	}
+	installAdminUploadThrottle(c, user, users)
 	c.Next()
 }
+
+func installAdminUploadThrottle(c *gin.Context, user *service.User, users *service.UserService) {
+	id := user.ID
+	ApplyUserUploadThrottle(c, user, func(ctx context.Context) (*service.User, error) {
+		return users.GetUserForPanelAuth(ctx, id)
+	})
+}
+
 func recordAdminKeyRequest(c *gin.Context, audit *service.AuditLogService, item *service.ScopedAdminKey) {
 	if audit == nil {
 		return

@@ -275,13 +275,15 @@ func (s *OpsService) listAllActiveUsersForOps(ctx context.Context) ([]User, erro
 	}
 
 	out := make([]User, 0, 128)
+	includeSubscriptions := false
 	page := 1
 	for {
 		users, pageInfo, err := s.userRepo.ListWithFilters(ctx, pagination.PaginationParams{
 			Page:     page,
 			PageSize: opsAccountsPageSize,
 		}, UserListFilters{
-			Status: StatusActive,
+			Status:               StatusActive,
+			IncludeSubscriptions: &includeSubscriptions,
 		})
 		if err != nil {
 			return nil, err
@@ -356,8 +358,8 @@ func (s *OpsService) getUsersLoadMapBestEffort(ctx context.Context, users []User
 	return out
 }
 
-// GetUserConcurrencyStats returns real-time concurrency usage for all active users.
-func (s *OpsService) GetUserConcurrencyStats(ctx context.Context) (map[int64]*UserConcurrencyInfo, *time.Time, error) {
+// GetUserConcurrencyStats includes active users who are still uploading before admission.
+func (s *OpsService) GetUserConcurrencyStats(ctx context.Context, uploadMbps map[int64]float64) (map[int64]*UserConcurrencyInfo, *time.Time, error) {
 	if err := s.RequireMonitoringEnabled(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -385,8 +387,7 @@ func (s *OpsService) GetUserConcurrencyStats(ctx context.Context) (map[int64]*Us
 			waiting = int64(load.WaitingCount)
 		}
 
-		// Skip users with no concurrency activity
-		if currentInUse == 0 && waiting == 0 {
+		if currentInUse == 0 && waiting == 0 && uploadMbps[u.ID] <= 0 {
 			continue
 		}
 

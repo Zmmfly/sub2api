@@ -54,6 +54,9 @@ func (h *GrokOAuthHandler) GetCapabilities(c *gin.Context) {
 func (h *GrokOAuthHandler) GenerateAuthURL(c *gin.Context) {
 	var req GrokGenerateAuthURLRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if response.RejectRequestBodyReadFailure(c) {
+			return
+		}
 		req = GrokGenerateAuthURLRequest{}
 	}
 	result, err := h.grokOAuthService.GenerateAuthURL(c.Request.Context(), req.ProxyID, req.RedirectURI)

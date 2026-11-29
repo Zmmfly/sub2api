@@ -165,6 +165,8 @@ type SystemSettings struct {
 	CustomMenuItems             string // JSON array of custom menu items
 	CustomEndpoints             string // JSON array of custom endpoints
 
+	RequestThrottleEnabled       bool
+	UploadRateDisplayMode        UploadRateDisplayMode
 	DefaultConcurrency           int
 	DefaultBalance               float64
 	RiskControlEnabled           bool
@@ -378,6 +380,8 @@ type PublicSettings struct {
 	WeChatOAuthOpenEnabled   bool
 	WeChatOAuthMPEnabled     bool
 	WeChatOAuthMobileEnabled bool
+	RequestThrottleEnabled   bool
+	UploadRateDisplayMode    UploadRateDisplayMode
 	BackendModeEnabled       bool
 	MCPEnabled               bool // 由部署配置 MCP_PUBLIC_URL 决定，不可在后台修改
 	PaymentEnabled           bool

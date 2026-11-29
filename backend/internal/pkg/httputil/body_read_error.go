@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"go.uber.org/zap"
 )
 
@@ -18,6 +19,7 @@ import (
 const (
 	RequestBodyReadErrorMaxBytes                   = "max_bytes"
 	RequestBodyReadErrorCapacity                   = "capacity"
+	RequestBodyReadErrorUploadUnavailable          = "upload_coordinator_unavailable"
 	RequestBodyReadErrorTimeout                    = "read_timeout"
 	RequestBodyReadErrorClientDisconnect           = "client_disconnect"
 	RequestBodyReadErrorTruncated                  = "truncated_body"
@@ -60,9 +62,8 @@ type RequestBodyReadFailure struct {
 	elapsed         time.Duration
 }
 
-// DescribeRequestBodyReadFailure classifies a request body read error. Timeouts
-// and client disconnects get their own status codes so they are not reported
-// as malformed requests; other failures keep the generic 400 response.
+// DescribeRequestBodyReadFailure classifies a request body read error for the
+// response and request diagnostics.
 func DescribeRequestBodyReadFailure(req *http.Request, err error) RequestBodyReadFailure {
 	failure := RequestBodyReadFailure{
 		Kind:            classifyRequestBodyReadError(req, err),
@@ -93,6 +94,9 @@ func DescribeRequestBodyReadFailure(req *http.Request, err error) RequestBodyRea
 	case RequestBodyReadErrorCapacity:
 		failure.Status = http.StatusServiceUnavailable
 		failure.Message = "Request body buffering capacity is exhausted; retry later"
+	case RequestBodyReadErrorUploadUnavailable:
+		failure.Status = http.StatusServiceUnavailable
+		failure.Message = "Upload rate coordinator temporarily unavailable"
 	case RequestBodyReadErrorTimeout:
 		failure.Status = http.StatusRequestTimeout
 		failure.Message = "Timed out reading request body"
@@ -154,6 +158,9 @@ func classifyRequestBodyReadError(req *http.Request, err error) string {
 	}
 	if errors.Is(err, ErrRequestBodyMemoryBudget) {
 		return RequestBodyReadErrorCapacity
+	}
+	if errors.Is(err, uploadrate.ErrUnavailable) {
+		return RequestBodyReadErrorUploadUnavailable
 	}
 	lower := strings.ToLower(err.Error())
 	if strings.Contains(lower, "decode content-encoding") {

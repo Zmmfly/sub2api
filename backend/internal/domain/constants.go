@@ -72,10 +72,12 @@ const (
 
 // Redeem type constants
 const (
-	RedeemTypeBalance      = "balance"
-	RedeemTypeConcurrency  = "concurrency"
-	RedeemTypeSubscription = "subscription"
-	RedeemTypeInvitation   = "invitation"
+	RedeemTypeBalance       = "balance"
+	RedeemTypeRequestUpload = "request_upload_mbps"
+	RedeemTypeUserUpload    = "user_upload_mbps"
+	RedeemTypeConcurrency   = "concurrency"
+	RedeemTypeSubscription  = "subscription"
+	RedeemTypeInvitation    = "invitation"
 )
 
 // PromoCode status constants

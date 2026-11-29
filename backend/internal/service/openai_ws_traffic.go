@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/traffic"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"github.com/gin-gonic/gin"
 )
 
@@ -120,6 +122,7 @@ type openAIWSFrameMeter struct {
 	payloadLeft uint64
 	control     bool
 	payload     atomic.Int64
+	uploadIdle  *wsUploadIdleClock
 	// messages counts first frames of data messages (text or binary opcode),
 	// so a caller can verify that it observed every message it attributes.
 	messages atomic.Int64
@@ -176,7 +179,36 @@ func (m *openAIWSFrameMeter) observe(b []byte) {
 	}
 	if data > 0 {
 		m.payload.Add(data)
+		if m.uploadIdle != nil && m.uploadIdle.progress.Enabled() {
+			m.uploadIdle.mu.Lock()
+			m.uploadIdle.lastPayload = m.uploadIdle.now()
+			m.uploadIdle.mu.Unlock()
+		}
 	}
+}
+
+// The idle clock discounts server-imposed waits. Only nonempty data payload,
+// including a partial frame, restarts the timer.
+type wsUploadIdleClock struct {
+	progress    *uploadrate.Progress
+	mu          sync.Mutex
+	lastPayload time.Time
+}
+
+func (c *wsUploadIdleClock) now() time.Time {
+	return time.Now().Add(-c.progress.TotalWait())
+}
+
+func (c *wsUploadIdleClock) remaining(start time.Time, timeout time.Duration) time.Duration {
+	if c == nil || !c.progress.Enabled() {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastPayload.After(start) {
+		start = c.lastPayload
+	}
+	return timeout - c.now().Sub(start)
 }
 
 // openAIWSWireCountingTransport installs an openAIWSWireCounter on successful

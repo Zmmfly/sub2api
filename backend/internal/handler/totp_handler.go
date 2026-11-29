@@ -80,6 +80,9 @@ func (h *TotpHandler) InitiateSetup(c *gin.Context) {
 
 	var req TotpSetupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if response.RejectRequestBodyReadFailure(c) {
+			return
+		}
 		// Allow empty body (optional params)
 		req = TotpSetupRequest{}
 	}

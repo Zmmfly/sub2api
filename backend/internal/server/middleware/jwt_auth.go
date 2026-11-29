@@ -21,7 +21,7 @@ func NewJWTAuthMiddleware(
 }
 
 type jwtUserReader interface {
-	GetByID(ctx context.Context, id int64) (*service.User, error)
+	GetUserForPanelAuth(ctx context.Context, id int64) (*service.User, error)
 }
 
 type userActivityToucher interface {
@@ -69,7 +69,7 @@ func jwtAuth(
 		}
 
 		// 从数据库获取最新的用户信息
-		user, err := userService.GetByID(c.Request.Context(), claims.UserID)
+		user, err := userService.GetUserForPanelAuth(c.Request.Context(), claims.UserID)
 		if err != nil {
 			if errors.Is(err, service.ErrUserNotFound) {
 				AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
@@ -108,6 +108,9 @@ func jwtAuth(
 			activityToucher.TouchLastActiveForUser(c.Request.Context(), user)
 		}
 
+		ApplyUserUploadThrottle(c, user, func(ctx context.Context) (*service.User, error) {
+			return userService.GetUserForPanelAuth(ctx, claims.UserID)
+		})
 		c.Next()
 	}
 }

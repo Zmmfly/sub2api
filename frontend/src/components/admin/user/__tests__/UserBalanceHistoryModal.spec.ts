@@ -29,6 +29,24 @@ async function openDialog() {
 }
 
 describe('UserBalanceHistoryModal request ordering', () => {
+  it.each(['request_upload_mbps', 'user_upload_mbps'])('filters and displays %s redemptions', async (type) => {
+    mocks.getUserBalanceHistory.mockResolvedValue({
+      items: [{ id: 3, code: 'UPLOAD-CODE', type, value: 7, used_at: '2026-11-28T00:00:00Z' }],
+      total: 1,
+      total_recharged: 0
+    })
+    const wrapper = await openDialog()
+    await flushPromises()
+    const filter = wrapper.findComponent({ name: 'Select' })
+    expect(filter.props('options')).toContainEqual({ value: type, label: `requestThrottle.${type}` })
+    filter.vm.$emit('update:modelValue', type)
+    filter.vm.$emit('change', type)
+    await flushPromises()
+    expect(mocks.getUserBalanceHistory).toHaveBeenLastCalledWith(1, 1, 15, type)
+    expect(wrapper.text()).toContain(`requestThrottle.${type}`)
+    expect(wrapper.text()).toContain('+7 Mbps')
+  })
+
   it('keeps the new user history when an old response finishes later', async () => {
     const old = deferred()
     mocks.getUserBalanceHistory.mockReturnValueOnce(old.promise).mockResolvedValueOnce(result(20))

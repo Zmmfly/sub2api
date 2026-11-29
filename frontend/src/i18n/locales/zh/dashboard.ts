@@ -778,10 +778,28 @@ export default {
     }
   },
 
+  requestThrottle: {
+    title: '请求限流',
+    request_upload_mbps: '单请求限流',
+    user_upload_mbps: '用户全局限流',
+    hint: '限制用户上传带宽。开启后，两档额度均默认 2 Mbps；同一用户的并发上传共享全局额度。',
+    invalid: '上传速率须为正整数 Mbps。',
+    liveRate: '实时上传速率',
+    displayMode: '实时上传速率显示',
+    displayWhenThrottled: '仅开启请求限流时显示',
+    displayHidden: '关闭显示',
+    displayAlways: '常驻显示',
+    liveRateHint: '最近 3 秒内，该用户所有连接上传到网关的平均总速率。',
+    liveRateUnavailable: '实时上传速率暂不可用',
+    uploadProgress: '上传进度',
+    uploadReceivedOfTotal: '已接收 {received} / {total}',
+    uploadReceivedUnknownSize: '已接收 {received}，请求体总长度未知',
+  },
+
   // Redeem
   redeem: {
     title: '兑换码',
-    description: '输入兑换码以充值余额或增加并发数',
+    description: '输入兑换码以充值余额、增加并发数或提高上传速率',
     currentBalance: '当前余额',
     concurrency: '并发数',
     requests: '请求',
@@ -798,7 +816,7 @@ export default {
     newConcurrency: '新并发数',
     aboutCodes: '关于兑换码',
     codeRule1: '每个兑换码只能使用一次',
-    codeRule2: '兑换码可以增加余额、并发数或试用权限',
+    codeRule2: '兑换码可以增加余额、并发数、单请求或用户全局上传速率，也可用于订阅',
     codeRule3: '如有兑换问题，请联系客服',
     codeRule4: '余额和并发数即时更新',
     recentActivity: '最近活动',

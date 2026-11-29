@@ -32,6 +32,7 @@ const (
 
 type opsRuntimeSettingsSnapshot struct {
 	monitoringEnabled bool
+	realtimeEnabled   bool
 	advanced          OpsAdvancedSettings
 }
 
@@ -182,7 +183,7 @@ func (s *OpsService) initRuntimeSettings(ctx context.Context) {
 		return
 	}
 	defaults := defaultOpsAdvancedSettingsForConfig(s.cfg)
-	s.runtimeSettings.Store(&opsRuntimeSettingsSnapshot{monitoringEnabled: true, advanced: *defaults})
+	s.runtimeSettings.Store(&opsRuntimeSettingsSnapshot{monitoringEnabled: true, realtimeEnabled: true, advanced: *defaults})
 	_ = s.RefreshRuntimeSettings(ctx)
 }
 
@@ -201,6 +202,7 @@ func (s *OpsService) RefreshRuntimeSettings(ctx context.Context) error {
 
 	values, err := s.settingRepo.GetMultiple(ctx, []string{
 		SettingKeyOpsMonitoringEnabled,
+		SettingKeyOpsRealtimeMonitoringEnabled,
 		SettingKeyOpsAdvancedSettings,
 		SettingKeyOpsRuntimeLogConfig,
 	})
@@ -220,7 +222,11 @@ func (s *OpsService) RefreshRuntimeSettings(ctx context.Context) error {
 	}
 	normalizeOpsAdvancedSettings(advanced)
 
-	s.runtimeSettings.Store(&opsRuntimeSettingsSnapshot{monitoringEnabled: monitoringEnabled, advanced: *advanced})
+	s.runtimeSettings.Store(&opsRuntimeSettingsSnapshot{
+		monitoringEnabled: monitoringEnabled,
+		realtimeEnabled:   parseOpsMonitoringEnabled(values[SettingKeyOpsRealtimeMonitoringEnabled]),
+		advanced:          *advanced,
+	})
 	if s.systemLogSink != nil {
 		persistAccessLogs := false
 		if raw, ok := values[SettingKeyOpsRuntimeLogConfig]; ok {
@@ -372,15 +378,14 @@ func (s *OpsService) RuntimeSettingsRefreshHealth() OpsRuntimeSettingsRefreshHea
 	}
 }
 
-// SetMonitoringEnabled publishes an already-persisted admin setting without a
-// database round trip.
-func (s *OpsService) SetMonitoringEnabled(enabled bool) {
+// SetMonitoringEnabled publishes persisted Ops switches to realtime readers.
+func (s *OpsService) SetMonitoringEnabled(enabled, realtimeEnabled bool) {
 	if s == nil {
 		return
 	}
 	s.runtimeSettingsMu.Lock()
 	current := s.runtimeSettings.Load()
-	next := &opsRuntimeSettingsSnapshot{monitoringEnabled: enabled, advanced: *defaultOpsAdvancedSettingsForConfig(s.cfg)}
+	next := &opsRuntimeSettingsSnapshot{monitoringEnabled: enabled, realtimeEnabled: realtimeEnabled, advanced: *defaultOpsAdvancedSettingsForConfig(s.cfg)}
 	if current != nil {
 		next.advanced = current.advanced
 	}
@@ -394,9 +399,10 @@ func (s *OpsService) storeAdvancedSettingsSnapshot(cfg *OpsAdvancedSettings) {
 	}
 	s.runtimeSettingsMu.Lock()
 	current := s.runtimeSettings.Load()
-	next := &opsRuntimeSettingsSnapshot{monitoringEnabled: true, advanced: *cfg}
+	next := &opsRuntimeSettingsSnapshot{monitoringEnabled: true, realtimeEnabled: true, advanced: *cfg}
 	if current != nil {
 		next.monitoringEnabled = current.monitoringEnabled
+		next.realtimeEnabled = current.realtimeEnabled
 	}
 	s.runtimeSettings.Store(next)
 	s.runtimeSettingsMu.Unlock()

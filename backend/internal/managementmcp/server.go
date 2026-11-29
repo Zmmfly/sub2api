@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -70,7 +73,20 @@ func NewHandler(dispatcher http.Handler, allowedOrigins []string) http.Handler {
 		// Bound the JSON-RPC envelope before the SDK allocates for it.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 		if err != nil {
-			http.Error(w, "MCP request body exceeds the limit or cannot be read", http.StatusRequestEntityTooLarge)
+			var maxErr *http.MaxBytesError
+			switch {
+			case r.Context().Err() != nil && !httputil.IsRequestBodyReadDeadline(err):
+				w.WriteHeader(499)
+			case errors.Is(err, uploadrate.ErrUnavailable):
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Upload rate coordinator temporarily unavailable", http.StatusServiceUnavailable)
+			case httputil.IsRequestBodyReadTimeout(err):
+				http.Error(w, "MCP request body upload timed out", http.StatusRequestTimeout)
+			case errors.As(err, &maxErr):
+				http.Error(w, "MCP request body exceeds the limit", http.StatusRequestEntityTooLarge)
+			default:
+				http.Error(w, "MCP request body cannot be read", http.StatusBadRequest)
+			}
 			return
 		}
 		// Accept exactly one JSON-RPC object per HTTP request. Without this, the

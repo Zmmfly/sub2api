@@ -199,6 +199,9 @@ func (s *RedeemService) GenerateRandomCode() (string, error) {
 
 // GenerateCodes 批量生成兑换码
 func (s *RedeemService) GenerateCodes(ctx context.Context, req GenerateCodesRequest) ([]RedeemCode, error) {
+	if err := validateUploadRedeemValue(req.Type, req.Value); err != nil {
+		return nil, err
+	}
 	if req.Count <= 0 {
 		return nil, errors.New("count must be greater than 0")
 	}
@@ -259,6 +262,9 @@ func (s *RedeemService) CreateCode(ctx context.Context, code *RedeemCode) error 
 	}
 	if code.Type == "" {
 		code.Type = RedeemTypeBalance
+	}
+	if err := validateUploadRedeemValue(code.Type, code.Value); err != nil {
+		return err
 	}
 	if code.Type != RedeemTypeInvitation && code.Value == 0 {
 		return errors.New("value must not be zero")
@@ -453,6 +459,10 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	// 验证兑换码类型的前置条件。邀请码属于注册流程，不能通过普通兑换接口使用。
 	switch redeemCode.Type {
 	case RedeemTypeBalance, RedeemTypeConcurrency:
+	case RedeemTypeRequestUpload, RedeemTypeUserUpload:
+		if err := validateUploadRedeemValue(redeemCode.Type, redeemCode.Value); err != nil {
+			return nil, err
+		}
 	case RedeemTypeSubscription:
 		if redeemCode.GroupID == nil {
 			return nil, infraerrors.BadRequest("REDEEM_CODE_INVALID", "invalid subscription redeem code: missing group_id")
@@ -501,6 +511,13 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			return nil, fmt.Errorf("update user balance: %w", err)
 		}
 
+	case RedeemTypeRequestUpload, RedeemTypeUserUpload:
+		if s.redeemUserRepo == nil {
+			return nil, errors.New("user repository does not support upload rate redemption")
+		}
+		if err := s.redeemUserRepo.AddRedeemUploadMbps(txCtx, userID, redeemCode.Type, int(redeemCode.Value)); err != nil {
+			return nil, err
+		}
 	case RedeemTypeConcurrency:
 		delta := int(redeemCode.Value)
 		if delta < 0 {
@@ -578,7 +595,7 @@ func (s *RedeemService) invalidateRedeemCaches(ctx context.Context, userID int64
 			defer cancel()
 			_ = s.billingCacheService.InvalidateUserBalance(cacheCtx, userID)
 		}()
-	case RedeemTypeConcurrency:
+	case RedeemTypeConcurrency, RedeemTypeRequestUpload, RedeemTypeUserUpload:
 		if s.authCacheInvalidator != nil {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 		}

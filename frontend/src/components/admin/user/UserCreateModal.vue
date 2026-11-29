@@ -54,6 +54,15 @@
         />
         <p class="input-hint">{{ t('admin.users.form.rpmLimitHint') }}</p>
       </div>
+      <fieldset>
+        <legend class="input-label">{{ t('requestThrottle.title') }}</legend>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label v-for="field in uploadRateFields" :key="field" class="block">
+            <span class="input-label">{{ t('requestThrottle.' + field) }} (Mbps)</span>
+            <input v-model.number="form[field]" type="number" min="1" :max="maxUploadMbps" step="1" required class="input" :data-test="field" />
+          </label>
+        </div>
+      </fieldset>
     </form>
     <template #footer>
       <div class="flex justify-end gap-3">
@@ -71,6 +80,7 @@
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
+import { uploadRateFields, defaultUploadMbps, maxUploadMbps, isValidUploadMbps } from '@/utils/requestThrottle'
 import { useI18n } from 'vue-i18n'; import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -82,13 +92,24 @@ const props = defineProps<{ show: boolean }>()
 const emit = defineEmits(['close', 'success']); const { t } = useI18n()
 const appStore = useAppStore()
 
-const form = reactive({ email: '', password: '', username: '', notes: '', role: 'user' as 'user' | 'admin', balance: '', concurrency: 1, rpm_limit: 0 })
+const initialForm = {
+  email: '', password: '', username: '', notes: '',
+  role: 'user' as 'user' | 'admin',
+  balance: '', concurrency: 1, rpm_limit: 0,
+  request_upload_mbps: defaultUploadMbps,
+  user_upload_mbps: defaultUploadMbps,
+}
+const form = reactive({ ...initialForm })
 
 const stepUp = useStepUp()
 const loading = ref(false)
 
 const submit = async () => {
   if (loading.value) return
+  if (uploadRateFields.some(field => !isValidUploadMbps(form[field]))) {
+    appStore.showError(t('requestThrottle.invalid'))
+    return
+  }
   loading.value = true
   try {
     const { balance: rawBalance, ...rest } = { ...form }
@@ -116,7 +137,9 @@ const submit = async () => {
   } finally { loading.value = false }
 }
 
-watch(() => props.show, (v) => { if(v) Object.assign(form, { email: '', password: '', username: '', notes: '', role: 'user', balance: '', concurrency: 1, rpm_limit: 0 }) })
+watch(() => props.show, (show) => {
+  if (show) Object.assign(form, initialForm)
+})
 
 const generateRandomPassword = () => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%^&*'

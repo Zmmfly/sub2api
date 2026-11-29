@@ -15,6 +15,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -61,6 +62,7 @@ func TestDescribeRequestBodyReadFailure(t *testing.T) {
 		{"unsupported encoding", context.Background(), errors.New(`decode Content-Encoding "br": unsupported Content-Encoding`), RequestBodyReadErrorUnsupportedContentEncoding, http.StatusBadRequest},
 		{"capacity", context.Background(), ErrRequestBodyMemoryBudget, RequestBodyReadErrorCapacity, http.StatusServiceUnavailable},
 		{"decoded capacity", context.Background(), &ContentEncodingError{Encoding: "gzip", Err: ErrRequestBodyMemoryBudget}, RequestBodyReadErrorCapacity, http.StatusServiceUnavailable},
+		{"upload coordinator", context.Background(), &RequestBodyReadError{Err: uploadrate.ErrUnavailable}, RequestBodyReadErrorUploadUnavailable, http.StatusServiceUnavailable},
 		{"other", context.Background(), errors.New("boom"), RequestBodyReadErrorIO, http.StatusBadRequest},
 	}
 	for _, tc := range tests {

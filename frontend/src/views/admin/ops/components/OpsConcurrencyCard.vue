@@ -2,6 +2,9 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { opsAPI, type OpsAccountAvailabilityStatsResponse, type OpsConcurrencyStatsResponse, type OpsUserConcurrencyStatsResponse } from '@/api/admin/ops'
+import { useLiveUploadRates } from '@/composables/useLiveUploadRates'
+import { useAppStore } from '@/stores/app'
+import { formatUploadMbps } from '@/utils/traffic'
 
 interface Props {
   platformFilter?: string
@@ -15,6 +18,7 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 const { t } = useI18n()
+const appStore = useAppStore()
 
 const loading = ref(false)
 const errorMessage = ref('')
@@ -24,10 +28,18 @@ const userConcurrency = ref<OpsUserConcurrencyStatsResponse | null>(null)
 
 // 用户视图开关
 const showByUser = ref(false)
+const userSort = ref<'concurrency' | 'upload'>('concurrency')
+const activeUserSort = computed(() => appStore.showLiveUploadRate ? userSort.value : 'concurrency')
 
-const realtimeEnabled = computed(() => {
-  return (concurrency.value?.enabled ?? true) && (availability.value?.enabled ?? true)
-})
+const monitoringEnabled = computed(() =>
+  (concurrency.value?.enabled ?? true) && (availability.value?.enabled ?? true) &&
+  (!showByUser.value || (userConcurrency.value?.enabled ?? true))
+)
+const uploadSnapshot = useLiveUploadRates(
+  () => showByUser.value && monitoringEnabled.value ? 'users' : null,
+  (_key, signal) => opsAPI.getUserUploadRates({ signal })
+)
+const realtimeEnabled = computed(() => monitoringEnabled.value && (!showByUser.value || uploadSnapshot.value?.enabled !== false))
 
 function safeNumber(n: unknown): number {
   return typeof n === 'number' && Number.isFinite(n) ? n : 0
@@ -90,13 +102,8 @@ interface AccountRow {
 // 用户行数据
 interface UserRow {
   key: string
-  user_id: number
-  user_email: string
-  username: string
-  current_in_use: number
-  max_capacity: number
-  waiting_in_queue: number
-  load_percentage: number
+  concurrency: OpsUserConcurrencyStatsResponse['user'][string] | undefined
+  uploadMbps: number | null
 }
 
 // 平台维度汇总
@@ -225,23 +232,26 @@ const accountRows = computed((): AccountRow[] => {
 
 // 用户维度详细
 const userRows = computed((): UserRow[] => {
-  const userStats = userConcurrency.value?.user || {}
-
-  return Object.keys(userStats)
-    .map(uid => {
-      const u = userStats[uid] || {}
-      return {
-        key: uid,
-        user_id: safeNumber(u.user_id),
-        user_email: u.user_email || `User ${uid}`,
-        username: u.username || '',
-        current_in_use: safeNumber(u.current_in_use),
-        max_capacity: safeNumber(u.max_capacity),
-        waiting_in_queue: safeNumber(u.waiting_in_queue),
-        load_percentage: safeNumber(u.load_percentage)
-      }
-    })
-    .sort((a, b) => b.current_in_use - a.current_in_use || b.load_percentage - a.load_percentage)
+  const concurrencyByUser = userConcurrency.value?.user ?? {}
+  const rates = uploadSnapshot.value?.upload_mbps_by_user
+  // Uploads can start before users acquire a concurrency slot.
+  const ids = new Set([...Object.keys(concurrencyByUser), ...Object.keys(rates ?? {})])
+  const rows: UserRow[] = []
+  for (const key of ids) {
+    const user = concurrencyByUser[key]
+    const uploadMbps = rates ? (rates[key] ?? 0) : null
+    if ((!appStore.showLiveUploadRate || uploadMbps === 0) && !user?.current_in_use && !user?.waiting_in_queue) continue
+    rows.push({ key, concurrency: user, uploadMbps })
+  }
+  return rows.sort((a, b) => {
+    if (activeUserSort.value === 'upload') {
+      const byRate = (b.uploadMbps ?? -1) - (a.uploadMbps ?? -1)
+      if (byRate) return byRate
+    }
+    return (b.concurrency?.current_in_use ?? -1) - (a.concurrency?.current_in_use ?? -1) ||
+      (b.concurrency?.load_percentage ?? -1) - (a.concurrency?.load_percentage ?? -1) ||
+      Number(a.key) - Number(b.key)
+  })
 })
 
 // 根据维度选择数据
@@ -265,7 +275,7 @@ async function loadData() {
   try {
     if (showByUser.value) {
       // 用户视图模式只加载用户并发数据
-      const userData = await opsAPI.getUserConcurrencyStats()
+      const userData = await opsAPI.getUserConcurrencyStats(appStore.showLiveUploadRate)
       userConcurrency.value = userData
     } else {
       // 常规模式加载账号/平台/分组数据
@@ -409,36 +419,54 @@ watch(
       </div>
 
       <!-- 用户视图 -->
-      <div v-else-if="displayDimension === 'user'" class="custom-scrollbar max-h-[360px] flex-1 space-y-2 overflow-y-auto p-3">
-        <div v-for="row in (displayRows as UserRow[])" :key="row.key" class="rounded-lg bg-gray-50 p-2.5 dark:bg-dark-900">
-          <!-- 用户信息和并发 -->
-          <div class="mb-1.5 flex items-center justify-between gap-2">
-            <div class="flex min-w-0 flex-1 items-center gap-1.5">
-              <span class="truncate text-[11px] font-bold text-gray-900 dark:text-white" :title="row.username || row.user_email">
-                {{ row.username || row.user_email }}
-              </span>
-              <span v-if="row.username" class="shrink-0 truncate text-[10px] text-gray-400 dark:text-gray-500" :title="row.user_email">
-                {{ row.user_email }}
-              </span>
-            </div>
-            <div class="flex shrink-0 items-center gap-2 text-[10px]">
-              <span class="font-mono font-bold text-gray-900 dark:text-white"> {{ row.current_in_use }}/{{ row.max_capacity }} </span>
-              <span :class="['font-bold', getLoadTextClass(row.load_percentage)]"> {{ Math.round(row.load_percentage) }}% </span>
-            </div>
-          </div>
-
-          <!-- 进度条 -->
-          <div class="h-1.5 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-dark-700">
-            <div class="h-full rounded-full transition-all duration-300" :class="getLoadBarClass(row.load_percentage)" :style="getLoadBarStyle(row.load_percentage)"></div>
-          </div>
-
-          <!-- 等待队列 -->
-          <div v-if="row.waiting_in_queue > 0" class="mt-1.5 flex justify-end">
-            <span class="rounded-full bg-purple-100 px-1.5 py-0.5 text-[10px] font-semibold text-purple-700 dark:bg-purple-900/30 dark:text-purple-400">
-              {{ t('admin.ops.concurrency.queued', { count: row.waiting_in_queue }) }}
-            </span>
-          </div>
-        </div>
+      <div v-else-if="displayDimension === 'user'" class="custom-scrollbar max-h-[360px] flex-1 overflow-auto">
+        <table class="w-full table-fixed text-xs" :class="{ 'min-w-[13rem]': appStore.showLiveUploadRate }">
+          <thead class="sticky top-0 bg-gray-50 text-gray-500 dark:bg-dark-900 dark:text-gray-400">
+            <tr>
+              <th scope="col" class="px-2 py-2 text-left font-medium">{{ t('admin.usage.user') }}</th>
+              <th scope="col" class="w-[32%] px-1.5 py-2 text-right font-medium" :aria-sort="activeUserSort === 'concurrency' ? 'descending' : 'none'">
+                <button type="button" class="max-w-full break-words hover:text-blue-600" @click="userSort = 'concurrency'">
+                  {{ t('admin.users.columns.concurrency') }} <span v-if="activeUserSort === 'concurrency'" aria-hidden="true">↓</span>
+                </button>
+              </th>
+              <th v-if="appStore.showLiveUploadRate" scope="col" class="w-[33%] px-1.5 py-2 text-right font-medium" :aria-sort="activeUserSort === 'upload' ? 'descending' : 'none'">
+                <button type="button" class="hover:text-blue-600" :title="t('requestThrottle.liveRateHint')" @click="userSort = 'upload'">
+                  {{ t('requestThrottle.liveRate') }} <span v-if="activeUserSort === 'upload'" aria-hidden="true">↓</span>
+                </button>
+              </th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
+            <tr v-for="row in userRows" :key="row.key">
+              <td class="px-2 py-1.5">
+                <div class="truncate font-medium text-gray-900 dark:text-white" :title="row.concurrency?.username || row.concurrency?.user_email">
+                  {{ row.concurrency?.username || row.concurrency?.user_email || `#${row.key}` }}
+                </div>
+                <div v-if="row.concurrency?.username && row.concurrency.user_email" class="truncate text-[10px] text-gray-500 dark:text-gray-400" :title="row.concurrency.user_email">
+                  {{ row.concurrency.user_email }}
+                </div>
+                <span v-if="row.concurrency && row.concurrency.waiting_in_queue > 0" class="rounded-full bg-purple-100 px-1.5 text-[10px] font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-400">
+                  {{ t('admin.ops.concurrency.queued', { count: row.concurrency.waiting_in_queue }) }}
+                </span>
+              </td>
+              <td class="px-1.5 py-1.5 text-right tabular-nums">
+                <template v-if="row.concurrency">
+                  <div class="flex flex-wrap items-baseline justify-end gap-x-1">
+                    <span class="font-medium text-gray-900 dark:text-white">{{ row.concurrency.current_in_use }}/{{ row.concurrency.max_capacity }}</span>
+                    <span :class="['text-[10px]', getLoadTextClass(row.concurrency.load_percentage)]">{{ Math.round(row.concurrency.load_percentage) }}%</span>
+                  </div>
+                  <div class="mt-1 h-1 overflow-hidden rounded-full bg-gray-200 dark:bg-dark-700">
+                    <div class="h-full rounded-full" :class="getLoadBarClass(row.concurrency.load_percentage)" :style="getLoadBarStyle(row.concurrency.load_percentage)"></div>
+                  </div>
+                </template>
+                <span v-else>—</span>
+              </td>
+              <td v-if="appStore.showLiveUploadRate" class="px-1.5 py-1.5 text-right font-medium tabular-nums text-gray-900 dark:text-white" :title="row.uploadMbps === null ? t('requestThrottle.liveRateUnavailable') : undefined">
+                {{ formatUploadMbps(row.uploadMbps) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <!-- 汇总视图（平台/分组） -->

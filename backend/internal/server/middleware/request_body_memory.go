@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/traffic"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -23,10 +25,19 @@ func RejectRequestBodyReadError(c *gin.Context, _ string, err error) bool {
 		c.Abort()
 		return true
 	}
-	if RejectRequestBodyMemoryOverload(c, err) {
-		return true
+	return RejectUploadRateUnavailable(c, err) || RejectRequestBodyMemoryOverload(c, err) || RejectRequestBodyReadTimeout(c, err)
+}
+
+func RejectUploadRateUnavailable(c *gin.Context, err error) bool {
+	if c == nil || !errors.Is(err, uploadrate.ErrUnavailable) {
+		return false
 	}
-	return RejectRequestBodyReadTimeout(c, err)
+	if !c.Writer.Written() {
+		c.Header("Retry-After", "1")
+		writeGatewayRequestBodyError(c, http.StatusServiceUnavailable, "Upload rate coordinator temporarily unavailable")
+	}
+	c.Abort()
+	return true
 }
 
 // RejectRequestBodyReadTimeout maps a stalled upload (per-read socket deadline)
@@ -41,25 +52,34 @@ func RejectRequestBodyReadTimeout(c *gin.Context, err error) bool {
 		c.Abort()
 		return true
 	}
-	const message = "Request body upload timed out"
+	if c.Request != nil {
+		if counter := traffic.RequestCounter(c.Request.Context()); counter != nil {
+			c.Set(uploadTimeoutBytesKey, counter.ObservedActualBytes())
+		}
+	}
+	writeGatewayRequestBodyError(c, http.StatusRequestTimeout, "Request body upload timed out")
+	c.Abort()
+	return true
+}
+
+const uploadTimeoutBytesKey = "request_body_timeout_bytes_read"
+
+// UploadTimeoutBytes returns the partial wire count at a gateway upload timeout.
+func UploadTimeoutBytes(c *gin.Context) (int64, bool) {
+	value, _ := c.Get(uploadTimeoutBytesKey)
+	n, ok := value.(int64)
+	return n, ok
+}
+
+func writeGatewayRequestBodyError(c *gin.Context, status int, message string) {
 	path := ""
 	if c.Request != nil && c.Request.URL != nil {
 		path = c.Request.URL.Path
 	}
-	switch {
-	case strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta"):
+	if strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta") {
 		service.SetOpsLocalErrorType(c, "invalid_request_error", "")
-		GoogleErrorWriter(c, http.StatusRequestTimeout, message)
-	case strings.Contains(path, "/messages"):
-		c.JSON(http.StatusRequestTimeout, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "invalid_request_error", "message": message},
-		})
-	default:
-		c.JSON(http.StatusRequestTimeout, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
 	}
-	c.Abort()
-	return true
+	writeGatewayInvalidRequest(c, status, message)
 }
 
 // RejectRequestBodyMemoryOverload keeps temporary capacity errors distinct

@@ -97,6 +97,31 @@ therefore delay usage submission and handler completion by up to the separate
 five-second quota persistence attempt, in addition to the other usage work.
 The configured worker count is not a hard global limit on database concurrency.
 
+## User upload bandwidth
+
+Enable **Request throttling** under **Settings → Users**. It starts disabled.
+Each user has a per-request limit and a shared upload limit, both initially
+2 Mbps. Set either limit from **Users**, individually or in bulk. Each redeem
+code type adds its face value in whole Mbps to the corresponding limit.
+
+The meter starts after authentication. HTTP/1, HTTP/2, SSE request bodies,
+and incoming WebSocket frames share the user limit across API keys and
+gateway replicas connected to the same Redis database. A WebSocket connection
+keeps its own per-request allowance for incoming frames. HTTP metering uses
+encoded body bytes. WebSocket metering includes frame headers and payloads
+before decompression. Server responses and outgoing frames use their existing
+write limits.
+
+One Mbps is 1,000,000 bits per second. A single 32 MiB body at 2 Mbps takes
+about 134 seconds. `gateway.request_body_read_timeout_seconds` measures the
+time spent in a socket read. Waiting for upload allowance uses a separate
+clock. A proxy or client can impose an additional deadline for the upload.
+
+Every proxy hop must stream request bodies for origin-side pacing to reach
+the sender. The Nginx example below disables request buffering across the
+server. The bundled Caddyfile leaves `request_buffers` unset. TCP receive
+buffers and HTTP/2 flow-control windows can still absorb short bursts.
+
 ## Sizing the request-body budget
 
 Size `request_body_memory_budget_bytes` for the final body allocations retained
@@ -194,6 +219,8 @@ server {
     client_max_body_size 256m;
     large_client_header_buffers 4 16k;
     limit_conn sub2api_conn 40;
+    proxy_http_version 1.1;
+    proxy_request_buffering off;
 
     location ~ ^/(auth|api/auth)/ {
         limit_req zone=sub2api_auth burst=10 nodelay;
@@ -208,7 +235,6 @@ server {
 
     location / {
         limit_req zone=sub2api_api burst=60 nodelay;
-        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -216,7 +242,6 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_buffering off;
-        proxy_request_buffering off;
         proxy_read_timeout 1800s;
         proxy_send_timeout 1800s;
         proxy_pass http://127.0.0.1:8080;

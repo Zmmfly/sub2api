@@ -173,6 +173,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue'
+import { isUploadRate, uploadRateFields } from '@/utils/requestThrottle'
 import { useI18n } from 'vue-i18n'
 import { adminAPI, type BalanceHistoryItem } from '@/api/admin'
 import { formatDateTime } from '@/utils/format'
@@ -205,6 +206,7 @@ const typeOptions = computed(() => [
   { value: 'affiliate_balance', label: t('admin.users.typeAffiliateBalance') },
   { value: 'admin_balance', label: t('admin.users.typeAdminBalance') },
   { value: 'concurrency', label: t('admin.users.typeConcurrency') },
+  ...uploadRateFields.map(value => ({ value, label: t('requestThrottle.' + value) })),
   { value: 'admin_concurrency', label: t('admin.users.typeAdminConcurrency') },
   { value: 'subscription', label: t('admin.users.typeSubscription') }
 ])
@@ -299,6 +301,7 @@ const getValueColor = (item: BalanceHistoryItem) => {
 
 // Item title
 const getItemTitle = (item: BalanceHistoryItem) => {
+  if (isUploadRate(item.type)) return t('requestThrottle.' + item.type)
   switch (item.type) {
     case 'balance':
       return t('redeem.balanceAddedRedeem')
@@ -319,6 +322,7 @@ const getItemTitle = (item: BalanceHistoryItem) => {
 
 // Format display value
 const formatValue = (item: BalanceHistoryItem) => {
+  if (isUploadRate(item.type)) return `+${item.value} Mbps`
   if (isBalanceType(item.type)) {
     const sign = item.value >= 0 ? '+' : ''
     return `${sign}$${item.value.toFixed(2)}`

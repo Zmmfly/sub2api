@@ -580,6 +580,13 @@
             />
           </template>
 
+          <template #cell-upload_rate="{ row }">
+            <span
+              class="whitespace-nowrap text-sm tabular-nums text-gray-700 dark:text-gray-300"
+              :title="t(uploadRates?.[row.id] == null ? 'requestThrottle.liveRateUnavailable' : 'requestThrottle.liveRateHint')"
+            >{{ formatUploadMbps(uploadRates?.[row.id]) }}</span>
+          </template>
+
           <template #cell-status="{ value }">
             <div class="flex items-center gap-1.5">
               <span
@@ -797,7 +804,9 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useTableSelection } from '@/composables/useTableSelection'
+import { useLiveUploadRates } from '@/composables/useLiveUploadRates'
 import { formatDateTime } from '@/utils/format'
+import { formatUploadMbps } from '@/utils/traffic'
 import Icon from '@/components/icons/Icon.vue'
 
 const { t } = useI18n()
@@ -898,6 +907,7 @@ const allColumns = computed<Column[]>(() => [
   { key: 'usage_gemini', label: t('admin.users.columns.usageGemini'), sortable: false },
   { key: 'usage_antigravity', label: t('admin.users.columns.usageAntigravity'), sortable: false },
   { key: 'concurrency', label: t('admin.users.columns.concurrency'), sortable: true },
+  ...(appStore.showLiveUploadRate ? [{ key: 'upload_rate', label: t('requestThrottle.liveRate'), sortable: false }] : []),
   { key: 'status', label: t('admin.users.columns.status'), sortable: true },
   { key: 'last_active_at', label: t('admin.users.columns.lastActive'), sortable: true },
   { key: 'last_used_at', label: t('admin.users.columns.lastUsed'), sortable: true },
@@ -1041,6 +1051,14 @@ const columns = computed<Column[]>(() =>
 
 const users = ref<AdminUser[]>([])
 const loading = ref(false)
+const uploadRates = useLiveUploadRates(
+  () => {
+    if (loading.value || hiddenColumns.has('upload_rate')) return null
+    // Scoped user-list responses expose concurrency only with users.read.
+    return users.value.filter(user => user.concurrency != null).map(user => user.id).join(',') || null
+  },
+  (ids, signal) => adminAPI.users.getUploadRates(ids.split(',').map(Number), signal)
+)
 const searchQuery = ref('')
 const USER_SORT_STORAGE_KEY = 'admin-users-table-sort'
 const loadInitialSortState = (): { sort_by: string; sort_order: 'asc' | 'desc' } => {

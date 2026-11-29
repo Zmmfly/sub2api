@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import BulkEditUserModal from '../BulkEditUserModal.vue'
+import { uploadRateFields } from '@/utils/requestThrottle'
 
 const { batchUpdateLimits, showSuccess, showError } = vi.hoisted(() => ({
   batchUpdateLimits: vi.fn(),
@@ -48,6 +49,22 @@ const mountModal = () => mount(BulkEditUserModal, {
 })
 
 describe('BulkEditUserModal', () => {
+  it.each(uploadRateFields)('updates only the selected limit %s', async (field) => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const wrapper = mountModal()
+    await wrapper.get(`[data-test="enable-${field}"]`).trigger('click')
+    const input = wrapper.get<HTMLInputElement>(`[data-test="${field}"]`)
+    expect(input.element.value).toBe('2')
+    await input.setValue('1.5')
+    await wrapper.get('form').trigger('submit')
+    expect(batchUpdateLimits).not.toHaveBeenCalled()
+    await input.setValue('15')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(batchUpdateLimits).toHaveBeenCalledWith({ user_ids: [4, 7], all: false, [field]: 15 })
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`requestThrottle.${field} 15 Mbps`))
+  })
+
   beforeEach(() => {
     batchUpdateLimits.mockReset()
     showSuccess.mockReset()

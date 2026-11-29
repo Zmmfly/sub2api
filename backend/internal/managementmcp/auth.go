@@ -63,10 +63,27 @@ func Authenticate(tokens TokenAuthenticator, allowedOrigins []string, resourceUR
 			middleware.AbortWithError(c, http.StatusUnauthorized, "INVALID_MCP_TOKEN", "MCP OAuth access token is invalid or expired")
 			return
 		}
+		// REST dispatch reads an in-memory body encoded from the parsed arguments.
+		// Charge bandwidth once for the external JSON-RPC upload.
+		middleware.ApplyUserUploadThrottle(c, uploadUser(principal), func(ctx context.Context) (*service.User, error) {
+			fresh, err := tokens.Authenticate(ctx, parts[1])
+			if err != nil || fresh == nil {
+				return nil, err
+			}
+			return uploadUser(fresh), nil
+		})
 		identity := &authenticatedRequest{principal: principal, request: c.Request}
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), requestKey{}, identity))
 		setSubject(c, principal)
 		c.Next()
+	}
+}
+
+func uploadUser(principal *service.MCPPrincipal) *service.User {
+	return &service.User{
+		ID:                principal.UserID,
+		RequestUploadMbps: principal.RequestUploadMbps,
+		UserUploadMbps:    principal.UserUploadMbps,
 	}
 }
 

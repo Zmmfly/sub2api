@@ -68,6 +68,8 @@ type CreateUserRequest struct {
 	Balance              *float64 `json:"balance"`
 	Concurrency          int      `json:"concurrency"`
 	RPMLimit             int      `json:"rpm_limit"`
+	RequestUploadMbps    *int     `json:"request_upload_mbps" binding:"omitempty,min=1,max=2147483647"`
+	UserUploadMbps       *int     `json:"user_upload_mbps" binding:"omitempty,min=1,max=2147483647"`
 	AllowedGroups        []int64  `json:"allowed_groups"`
 	RestrictPublicGroups bool     `json:"restrict_public_groups"`
 }
@@ -83,6 +85,8 @@ type UpdateUserRequest struct {
 	Balance              *float64 `json:"balance"`
 	Concurrency          *int     `json:"concurrency"`
 	RPMLimit             *int     `json:"rpm_limit"`
+	RequestUploadMbps    *int     `json:"request_upload_mbps" binding:"omitempty,min=1,max=2147483647"`
+	UserUploadMbps       *int     `json:"user_upload_mbps" binding:"omitempty,min=1,max=2147483647"`
 	Status               string   `json:"status" binding:"omitempty,oneof=active disabled"`
 	AllowedGroups        *[]int64 `json:"allowed_groups"`
 	RestrictPublicGroups *bool    `json:"restrict_public_groups"`
@@ -309,6 +313,8 @@ func (h *UserHandler) Create(c *gin.Context) {
 		Balance:              req.Balance,
 		Concurrency:          req.Concurrency,
 		RPMLimit:             req.RPMLimit,
+		RequestUploadMbps:    req.RequestUploadMbps,
+		UserUploadMbps:       req.UserUploadMbps,
 		AllowedGroups:        req.AllowedGroups,
 		RestrictPublicGroups: req.RestrictPublicGroups,
 		ActorAdminID:         getAdminIDFromContext(c),
@@ -368,6 +374,8 @@ func (h *UserHandler) Update(c *gin.Context) {
 		Balance:              req.Balance,
 		Concurrency:          req.Concurrency,
 		RPMLimit:             req.RPMLimit,
+		RequestUploadMbps:    req.RequestUploadMbps,
+		UserUploadMbps:       req.UserUploadMbps,
 		Status:               req.Status,
 		AllowedGroups:        req.AllowedGroups,
 		RestrictPublicGroups: req.RestrictPublicGroups,
@@ -634,13 +642,12 @@ func (h *UserHandler) BatchUpdateConcurrency(c *gin.Context) {
 	response.Success(c, gin.H{"affected": affected})
 }
 
-// BatchUpdateLimits overwrites concurrency and/or RPM limits for multiple users.
+// BatchUpdateLimits overwrites selected limits for multiple users.
 // POST /api/v1/admin/users/batch-limits
 type BatchUpdateLimitsRequest struct {
-	UserIDs     []int64 `json:"user_ids"`
-	All         bool    `json:"all"`
-	Concurrency *int    `json:"concurrency" binding:"omitempty,min=0"`
-	RPMLimit    *int    `json:"rpm_limit" binding:"omitempty,min=0"`
+	UserIDs []int64 `json:"user_ids"`
+	All     bool    `json:"all"`
+	service.UserLimitUpdates
 }
 
 func (h *UserHandler) BatchUpdateLimits(c *gin.Context) {
@@ -649,8 +656,8 @@ func (h *UserHandler) BatchUpdateLimits(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
-	if req.Concurrency == nil && req.RPMLimit == nil {
-		response.BadRequest(c, "at least one of concurrency or rpm_limit is required")
+	if req.UserLimitUpdates == (service.UserLimitUpdates{}) {
+		response.BadRequest(c, "at least one user limit is required")
 		return
 	}
 	if !req.All && len(req.UserIDs) == 0 {
@@ -691,8 +698,7 @@ func (h *UserHandler) BatchUpdateLimits(c *gin.Context) {
 	affected, err := h.adminService.BatchUpdateLimits(
 		c.Request.Context(),
 		userIDs,
-		req.Concurrency,
-		req.RPMLimit,
+		req.UserLimitUpdates,
 	)
 	if err != nil {
 		response.ErrorFrom(c, err)

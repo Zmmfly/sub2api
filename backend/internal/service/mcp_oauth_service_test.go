@@ -314,6 +314,19 @@ func TestMCPOAuthCodeBindingFailuresDoNotConsumeCode(t *testing.T) {
 	}
 }
 
+func TestMCPOAuthPrincipalCarriesCurrentUploadRates(t *testing.T) {
+	f := newMCPOAuthFixture(t)
+	token, err := f.s.Token(t.Context(), f.code(t, "", nil), mcpTestResource)
+	require.NoError(t, err)
+	for _, rates := range [][2]int{{3, 7}, {5, 12}} {
+		f.u.user.RequestUploadMbps, f.u.user.UserUploadMbps = rates[0], rates[1]
+		principal, err := f.s.Authenticate(t.Context(), token.AccessToken)
+		require.NoError(t, err)
+		require.Equal(t, rates[0], principal.RequestUploadMbps)
+		require.Equal(t, rates[1], principal.UserUploadMbps)
+	}
+}
+
 func TestMCPOAuthCodeReplayRevokesEntireGrant(t *testing.T) {
 	f := newMCPOAuthFixture(t)
 	input := f.code(t, "", nil)

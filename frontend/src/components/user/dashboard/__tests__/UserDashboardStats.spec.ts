@@ -71,7 +71,7 @@ function quota(over: Partial<PlatformQuotaItem> & { platform: string }): Platfor
 
 function mountStats(stats: UserStatsType, platformQuotas: PlatformQuotaItem[] | null = null, isSimple = false) {
   return mount(UserDashboardStats, {
-    props: { stats, balance: 0, isSimple, platformQuotas },
+    props: { stats, balance: 0, isSimple, platformQuotas, showUploadRate: true },
     global: { stubs: { Icon: true } },
   })
 }
@@ -80,6 +80,29 @@ function mountStats(stats: UserStatsType, platformQuotas: PlatformQuotaItem[] | 
 function cardPlatforms(w: VueWrapper): string[] {
   return w.findAll('[data-testid="platform-card"]').map((c) => c.attributes('data-platform') ?? '')
 }
+
+it('shows live upload alongside RPM and TPM, distinguishing idle and unavailable measurements', async () => {
+  const wrapper = mountStats(makeStats({ rpm: 7, tpm: 29 }), null, true)
+  const speed = wrapper.get('[data-testid="live-upload-rate"]')
+  const card = speed.element.closest('.card')!
+  expect(card.textContent).toContain('dashboard.performance')
+  expect(card.textContent).toContain('RPM')
+  expect(card.textContent).toContain('TPM')
+  expect(speed.text()).toBe('—')
+  expect(speed.attributes('aria-label')).toBe('requestThrottle.liveRateUnavailable')
+  await wrapper.setProps({ uploadMbps: 1.628 })
+  expect(speed.text()).toBe('1.63 Mbps')
+  await wrapper.setProps({ uploadMbps: 0 })
+  expect(speed.text()).toBe('0 Mbps')
+  await wrapper.setProps({ uploadMbps: null })
+  expect(speed.text()).toBe('—')
+  expect(speed.attributes('title')).toBe('requestThrottle.liveRateUnavailable')
+  await wrapper.setProps({ showUploadRate: false })
+  expect(wrapper.find('[data-testid="live-upload-rate"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('requestThrottle.liveRate')
+  expect(card.textContent).toContain('RPM')
+  expect(card.textContent).toContain('TPM')
+})
 
 describe('UserDashboardStats 按平台拆分', () => {
   it('只有用量的平台才产生卡片；三档全空的限额记录不产生卡片', () => {

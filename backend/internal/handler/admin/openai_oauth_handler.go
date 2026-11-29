@@ -115,6 +115,9 @@ type OpenAIGenerateAuthURLRequest struct {
 func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 	var req OpenAIGenerateAuthURLRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if response.RejectRequestBodyReadFailure(c) {
+			return
+		}
 		// Allow empty body
 		req = OpenAIGenerateAuthURLRequest{}
 	}

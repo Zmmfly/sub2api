@@ -327,6 +327,24 @@ describe('useAppStore', () => {
   // --- 公开设置 ---
 
   describe('公开设置加载', () => {
+    it.each([
+      [undefined, false, true],
+      ['always', false, true], ['always', true, true],
+      ['when_throttled', false, false], ['when_throttled', true, true],
+      ['hidden', false, false], ['hidden', true, false],
+    ] as const)('resolves upload rate visibility %s with throttling %s', async (mode, throttled, expected) => {
+      const store = useAppStore()
+      expect(store.showLiveUploadRate).toBe(false)
+      vi.mocked(getPublicSettings).mockResolvedValue(createPublicSettings({
+        upload_rate_display_mode: mode,
+        request_throttle_enabled: throttled,
+      }))
+
+      await store.fetchPublicSettings()
+
+      expect(store.showLiveUploadRate).toBe(expected)
+    })
+
     it('并发调用复用并等待同一个请求，包括 force 调用', async () => {
       const deferred = createDeferred<PublicSettings>()
       vi.mocked(getPublicSettings).mockReturnValue(deferred.promise)

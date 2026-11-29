@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { post } = vi.hoisted(() => ({
+const { get, post } = vi.hoisted(() => ({
+  get: vi.fn(),
   post: vi.fn(),
 }))
 
 vi.mock('@/api/client', () => ({
   apiClient: {
+    get,
     post,
   },
 }))
@@ -13,6 +15,7 @@ vi.mock('@/api/client', () => ({
 import {
   batchUpdateLimits,
   bindUserAuthIdentity,
+  getUploadRates,
   type AdminBindAuthIdentityRequest,
   type AdminBoundAuthIdentity,
   type BatchUpdateUserLimitsRequest,
@@ -74,6 +77,8 @@ const batchRequestContractExact: Assert<
       all?: boolean
       concurrency?: number
       rpm_limit?: number
+      request_upload_mbps?: number
+      user_upload_mbps?: number
     }
   >
 > = true
@@ -83,7 +88,27 @@ const batchResponseContractExact: Assert<
 
 describe('admin users api auth identity binding', () => {
   beforeEach(() => {
+    get.mockReset()
     post.mockReset()
+  })
+
+  it('requests live rates in bounded batches using the caller signal', async () => {
+    const ids = Array.from({ length: 1000 }, (_, index) => index + 1)
+    const signal = new AbortController().signal
+    const expected = Object.fromEntries(ids.map(id => [id, id === 1 ? 0 : 1.63]))
+    get.mockImplementation(async (_path, { params }: { params: { user_ids: string } }) => ({
+      data: { upload_mbps_by_user: Object.fromEntries(params.user_ids.split(',').map(id => [id, expected[id]])) }
+    }))
+
+    expect(await getUploadRates(ids, signal)).toEqual(expected)
+    const requestedIds = get.mock.calls.flatMap(([url, options]) => {
+      expect(url).toBe('/admin/users/upload-rates')
+      expect(options.signal).toBe(signal)
+      const batch = options.params.user_ids.split(',').map(Number)
+      expect(batch.length).toBeLessThanOrEqual(500)
+      return batch
+    })
+    expect(requestedIds).toEqual(ids)
   })
 
   it('posts the backend-compatible auth identity bind payload and returns the backend response shape', async () => {

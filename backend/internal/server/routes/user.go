@@ -8,6 +8,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// Live upload samples must be fetched afresh by browsers and proxies.
+func preventLiveUploadResponseCaching(c *gin.Context) {
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	c.Header("Pragma", "no-cache")
+	c.Header("Expires", "0")
+	c.Next()
+}
+
 // RegisterUserRoutes 注册用户相关路由（需要认证）
 func RegisterUserRoutes(
 	v1 *gin.RouterGroup,
@@ -101,6 +109,9 @@ func RegisterUserRoutes(
 		{
 			channels.GET("/available", h.AvailableChannel.List)
 		}
+
+		// The live meter samples only the authenticated user's recent uploads.
+		authenticated.GET("/usage/dashboard/upload-rate", preventLiveUploadResponseCaching, h.Usage.DashboardUploadRate)
 
 		// 使用记录（聚合统计属重查询，叠加更严格的按用户限流）
 		usage := authenticated.Group("/usage")

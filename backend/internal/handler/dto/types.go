@@ -33,7 +33,9 @@ type User struct {
 	TotalRecharged             float64            `json:"total_recharged"`
 
 	// RPMLimit 用户级每分钟请求数上限（0 = 不限制），仅在所用分组未设置 rpm_limit 时作为兜底生效。
-	RPMLimit int `json:"rpm_limit"`
+	RPMLimit          int `json:"rpm_limit"`
+	RequestUploadMbps int `json:"request_upload_mbps"`
+	UserUploadMbps    int `json:"user_upload_mbps"`
 
 	APIKeys       []APIKey           `json:"api_keys,omitempty"`
 	Subscriptions []UserSubscription `json:"subscriptions,omitempty"`

@@ -165,6 +165,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			AbortWithError(c, 401, "USER_INACTIVE", "User account is not active")
 			return
 		}
+		installAPIKeyUploadThrottle(c, apiKey.User, apiKeyService, apiKeyString)
 		if abortIfAPIKeyGroupUnavailable(c, apiKey) {
 			return
 		}
@@ -295,6 +296,16 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		c.Next()
 	}
+}
+
+func installAPIKeyUploadThrottle(c *gin.Context, user *service.User, keys *service.APIKeyService, credential string) {
+	ApplyUserUploadThrottle(c, user, func(ctx context.Context) (*service.User, error) {
+		fresh, err := keys.GetByKey(ctx, credential)
+		if err != nil {
+			return nil, err
+		}
+		return fresh.User, nil
+	})
 }
 
 func apiKeyHeadersTooLarge(c *gin.Context) bool {

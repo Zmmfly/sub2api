@@ -114,14 +114,16 @@ type MCPOAuthGrant struct {
 }
 
 type MCPPrincipal struct {
-	GrantID     string
-	UserID      int64
-	Role        string
-	Scope       string
-	ReadOnly    bool
-	Concurrency int
-	Email       string
-	Resource    string
+	GrantID           string
+	UserID            int64
+	Role              string
+	Scope             string
+	ReadOnly          bool
+	Concurrency       int
+	RequestUploadMbps int
+	UserUploadMbps    int
+	Email             string
+	Resource          string
 }
 
 type MCPOAuthTokenInput struct {
@@ -644,8 +646,11 @@ func (s *MCPOAuthService) Authenticate(ctx context.Context, raw string) (*MCPPri
 			return nil, err
 		}
 	}
-	return &MCPPrincipal{GrantID: grant.ID, UserID: user.ID, Role: user.Role, Scope: grant.Scope,
-		ReadOnly: grant.ReadOnly, Concurrency: user.Concurrency, Email: user.Email, Resource: grant.Resource}, nil
+	return &MCPPrincipal{
+		GrantID: grant.ID, UserID: user.ID, Role: user.Role, Scope: grant.Scope,
+		ReadOnly: grant.ReadOnly, Concurrency: user.Concurrency, Email: user.Email, Resource: grant.Resource,
+		RequestUploadMbps: user.RequestUploadMbps, UserUploadMbps: user.UserUploadMbps,
+	}, nil
 }
 
 func (s *MCPOAuthService) ListGrants(ctx context.Context, userID int64) ([]*MCPOAuthGrant, error) {

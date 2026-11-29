@@ -155,3 +155,43 @@ func TestSettingHandler_GetPublicSettings_ExposesWeChatOAuthModeCapabilities(t *
 	require.True(t, resp.Data.WeChatOAuthOpenEnabled)
 	require.True(t, resp.Data.WeChatOAuthMPEnabled)
 }
+
+func TestRequestThrottlePublicAPIAndHTMLInjection(t *testing.T) {
+	const modeKey = service.SettingKeyUploadRateDisplayMode
+	for _, tc := range []struct {
+		name   string
+		stored map[string]string
+		want   bool
+		mode   string
+	}{
+		{"missing", nil, false, "always"},
+		{"enabled", map[string]string{service.SettingKeyRequestThrottleEnabled: "true", modeKey: "hidden"}, true, "hidden"},
+		{"disabled", map[string]string{service.SettingKeyRequestThrottleEnabled: "false", modeKey: "when_throttled"}, false, "when_throttled"},
+		{"unknown stored mode", map[string]string{modeKey: "unknown"}, false, "always"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := service.NewSettingService(&settingHandlerPublicRepoStub{values: tc.stored}, &config.Config{})
+			h := NewSettingHandler(svc, "test")
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil)
+			h.GetPublicSettings(c)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var response struct {
+				Data map[string]any `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Equal(t, tc.want, response.Data[service.SettingKeyRequestThrottleEnabled])
+			require.Equal(t, tc.mode, response.Data[modeKey])
+
+			payload, err := svc.GetPublicSettingsForInjection(t.Context())
+			require.NoError(t, err)
+			raw, err := json.Marshal(payload)
+			require.NoError(t, err)
+			var injected map[string]any
+			require.NoError(t, json.Unmarshal(raw, &injected))
+			require.Equal(t, tc.want, injected[service.SettingKeyRequestThrottleEnabled])
+			require.Equal(t, tc.mode, injected[modeKey])
+		})
+	}
+}

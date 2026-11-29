@@ -163,6 +163,9 @@ type SettingService struct {
 	openAIQuotaAutoPauseSettingsSF    singleflight.Group
 	openAIAPIKeyHealthBreakerCache    atomic.Value // *cachedOpenAIAPIKeyHealthBreakerSettings
 
+	requestThrottleMu    sync.Mutex
+	requestThrottleCache atomic.Pointer[requestThrottleSetting]
+
 	// trafficCompression owns the local/Redis cache used by both compression paths.
 	trafficCompression trafficCompressionRuntime
 

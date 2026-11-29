@@ -85,6 +85,17 @@ func (b *Counter) CompleteOriginal() {
 		b.mu.Unlock()
 	}
 }
+
+// ObservedActualBytes includes partial reads even when the final measurement is unknown.
+func (b *Counter) ObservedActualBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.actual
+}
+
 func (b *Counter) CompleteActual() {
 	if b != nil {
 		b.mu.Lock()

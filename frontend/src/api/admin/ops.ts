@@ -418,8 +418,20 @@ export async function getConcurrencyStats(platform?: string, groupId?: number | 
   return data
 }
 
-export async function getUserConcurrencyStats(): Promise<OpsUserConcurrencyStatsResponse> {
-  const { data } = await apiClient.get<OpsUserConcurrencyStatsResponse>('/admin/ops/user-concurrency')
+export async function getUserConcurrencyStats(includeUploading = true): Promise<OpsUserConcurrencyStatsResponse> {
+  const { data } = await apiClient.get<OpsUserConcurrencyStatsResponse>('/admin/ops/user-concurrency', {
+    params: { include_uploading: includeUploading },
+  })
+  return data
+}
+
+export interface OpsUserUploadRatesResponse {
+  enabled: boolean
+  upload_mbps_by_user: Record<string, number>
+}
+
+export async function getUserUploadRates(options: { signal?: AbortSignal } = {}): Promise<OpsUserUploadRatesResponse> {
+  const { data } = await apiClient.get<OpsUserUploadRatesResponse>('/admin/ops/user-upload-rates', options)
   return data
 }
 
@@ -1009,6 +1021,8 @@ export interface OpsErrorLog {
 
 export interface OpsErrorDetail extends OpsErrorLog {
   error_body: string
+  upload_bytes_read?: number | null
+  upload_content_length?: number | null
 
   // Upstream context (optional; enriched by gateway services)
   upstream_status_code?: number | null
@@ -1397,6 +1411,7 @@ export const opsAPI = {
   getOpenAITokenStats,
   getConcurrencyStats,
   getUserConcurrencyStats,
+  getUserUploadRates,
   getAccountAvailabilityStats,
   getRealtimeTrafficSummary,
   subscribeQPS,

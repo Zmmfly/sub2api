@@ -2301,6 +2301,18 @@ func init() {
 	userDescRpmLimit := userFields[21].Descriptor()
 	// user.DefaultRpmLimit holds the default value on creation for the rpm_limit field.
 	user.DefaultRpmLimit = userDescRpmLimit.Default.(int)
+	// userDescRequestUploadMbps is the schema descriptor for request_upload_mbps field.
+	userDescRequestUploadMbps := userFields[22].Descriptor()
+	// user.DefaultRequestUploadMbps holds the default value on creation for the request_upload_mbps field.
+	user.DefaultRequestUploadMbps = userDescRequestUploadMbps.Default.(int)
+	// user.RequestUploadMbpsValidator is a validator for the "request_upload_mbps" field. It is called by the builders before save.
+	user.RequestUploadMbpsValidator = userDescRequestUploadMbps.Validators[0].(func(int) error)
+	// userDescUserUploadMbps is the schema descriptor for user_upload_mbps field.
+	userDescUserUploadMbps := userFields[23].Descriptor()
+	// user.DefaultUserUploadMbps holds the default value on creation for the user_upload_mbps field.
+	user.DefaultUserUploadMbps = userDescUserUploadMbps.Default.(int)
+	// user.UserUploadMbpsValidator is a validator for the "user_upload_mbps" field. It is called by the builders before save.
+	user.UserUploadMbpsValidator = userDescUserUploadMbps.Validators[0].(func(int) error)
 	userallowedgroupFields := schema.UserAllowedGroup{}.Fields()
 	_ = userallowedgroupFields
 	// userallowedgroupDescCreatedAt is the schema descriptor for created_at field.

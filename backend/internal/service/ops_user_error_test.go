@@ -65,6 +65,39 @@ func TestCategoryToFilter(t *testing.T) {
 	}
 }
 
+func TestUserErrorRequestDetailUploadProgress(t *testing.T) {
+	received, declared := int64(0), int64(4096)
+	for _, tc := range []struct {
+		read, length *int64
+	}{
+		{&received, &declared},
+		{&received, nil},
+		{nil, nil},
+	} {
+		detail := &OpsErrorLogDetail{UploadBytesRead: tc.read, UploadContentLength: tc.length}
+		body, err := json.Marshal(ToUserErrorRequestDetail(detail))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]*int64{"upload_bytes_read": tc.read, "upload_content_length": tc.length} {
+			if want == nil {
+				if _, exists := out[name]; exists {
+					t.Fatalf("missing %s unexpectedly serialized: %s", name, body)
+				}
+				continue
+			}
+			var got int64
+			if err := json.Unmarshal(out[name], &got); err != nil || got != *want {
+				t.Fatalf("%s field = %s, want %d", name, out[name], *want)
+			}
+		}
+	}
+}
+
 func TestToUserErrorRequest_RedactsSensitiveFields(t *testing.T) {
 	src := &OpsErrorLog{
 		ID:              123,

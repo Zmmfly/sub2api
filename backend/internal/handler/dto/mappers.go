@@ -35,6 +35,8 @@ func UserFromServiceShallow(u *service.User) *User {
 		BalanceNotifyExtraEmails:   NotifyEmailEntriesFromService(u.BalanceNotifyExtraEmails),
 		TotalRecharged:             u.TotalRecharged,
 		RPMLimit:                   u.RPMLimit,
+		RequestUploadMbps:          service.EffectiveUploadMbps(u.RequestUploadMbps),
+		UserUploadMbps:             service.EffectiveUploadMbps(u.UserUploadMbps),
 		DeletedAt:                  u.DeletedAt,
 	}
 }

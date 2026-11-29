@@ -5,13 +5,14 @@ import OpsErrorDetailModal from '../OpsErrorDetailModal.vue'
 const mocks = vi.hoisted(() => ({
   copyToClipboard: vi.fn(),
   getRequestErrorDetail: vi.fn(),
+  getUpstreamErrorDetail: vi.fn(),
   listRequestErrorUpstreamErrors: vi.fn()
 }))
 
 vi.mock('@/api/admin/ops', () => ({
   opsAPI: {
     getRequestErrorDetail: mocks.getRequestErrorDetail,
-    getUpstreamErrorDetail: vi.fn(),
+    getUpstreamErrorDetail: mocks.getUpstreamErrorDetail,
     listRequestErrorUpstreamErrors: mocks.listRequestErrorUpstreamErrors
   }
 }))
@@ -35,8 +36,25 @@ vi.mock('vue-i18n', async (importOriginal) => {
 describe('OpsErrorDetailModal', () => {
   beforeEach(() => {
     mocks.getRequestErrorDetail.mockReset()
+    mocks.getUpstreamErrorDetail.mockReset()
     mocks.listRequestErrorUpstreamErrors.mockReset()
     mocks.listRequestErrorUpstreamErrors.mockResolvedValue({ items: [] })
+  })
+
+  it.each([
+    ['request', { upload_bytes_read: 0, upload_content_length: 1024 }, true],
+    ['request', { upstream_status_code: 408 }, false],
+    ['upstream', { upstream_status_code: 408, upload_bytes_read: 512 }, false],
+  ] as const)('shows local upload progress in request details (%s)', async (errorType, fields, visible) => {
+    const load = errorType === 'upstream' ? mocks.getUpstreamErrorDetail : mocks.getRequestErrorDetail
+    load.mockResolvedValue({ id: 1, status_code: 408, created_at: '2026-11-28T00:00:00Z', ...fields })
+    const wrapper = shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 1, errorType },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true, UploadTimeoutProgress: false } }
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="upload-timeout-progress"]').exists()).toBe(visible)
+    if (visible) expect(wrapper.text()).toContain('requestThrottle.uploadReceivedOfTotal')
   })
 
   it('prioritizes upstream root cause and deduplicates diagnostic payloads', async () => {

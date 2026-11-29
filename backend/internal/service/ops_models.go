@@ -81,6 +81,9 @@ type OpsErrorLogDetail struct {
 
 	ErrorBody string `json:"error_body"`
 
+	UploadBytesRead     *int64 `json:"upload_bytes_read,omitempty"`
+	UploadContentLength *int64 `json:"upload_content_length,omitempty"`
+
 	// Upstream context (optional)
 	UpstreamStatusCode   *int   `json:"upstream_status_code,omitempty"`
 	UpstreamErrorMessage string `json:"upstream_error_message,omitempty"`

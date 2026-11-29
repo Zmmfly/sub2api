@@ -51,6 +51,15 @@ export const useAppStore = defineStore('app', () => {
 
   const hasActiveToasts = computed(() => toasts.value.length > 0)
   const backendModeEnabled = computed(() => cachedPublicSettings.value?.backend_mode_enabled ?? false)
+  const showLiveUploadRate = computed(() => {
+    const settings = cachedPublicSettings.value
+    if (!settings) return false
+    switch (settings.upload_rate_display_mode) {
+      case 'when_throttled': return settings.request_throttle_enabled === true
+      case 'hidden': return false
+      default: return true
+    }
+  })
 
   const loadingCount = ref<number>(0)
 
@@ -362,6 +371,7 @@ export const useAppStore = defineStore('app', () => {
         oidc_oauth_provider_name: 'OIDC',
         github_oauth_enabled: false,
         google_oauth_enabled: false,
+        upload_rate_display_mode: 'always',
         backend_mode_enabled: false,
         passkey_enabled: false,
         version: siteVersion.value,
@@ -467,6 +477,7 @@ export const useAppStore = defineStore('app', () => {
     // Computed
     hasActiveToasts,
     backendModeEnabled,
+    showLiveUploadRate,
 
     // Actions
     toggleSidebar,

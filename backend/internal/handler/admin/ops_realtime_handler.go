@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -89,7 +90,15 @@ func (h *OpsHandler) GetUserConcurrencyStats(c *gin.Context) {
 		return
 	}
 
-	users, collectedAt, err := h.opsService.GetUserConcurrencyStats(c.Request.Context())
+	ctx := c.Request.Context()
+	var uploadMbps map[int64]float64
+	if meter := middleware.UploadRateSourceFromContext(c); meter != nil && parseBoolQueryWithDefault(c.Query("include_uploading"), true) {
+		// Optional monitor samples should not interfere with concurrency data.
+		if rates, err := meter.ActiveRates(ctx); err == nil {
+			uploadMbps = rates
+		}
+	}
+	users, collectedAt, err := h.opsService.GetUserConcurrencyStats(ctx, uploadMbps)
 	if err != nil {
 		if isOpsRealtimeRequestCanceled(c, err) {
 			return

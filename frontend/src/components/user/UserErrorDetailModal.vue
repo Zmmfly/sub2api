@@ -53,6 +53,7 @@
           <span class="font-medium text-gray-500 dark:text-dark-400">{{ t('usage.errors.detail.upstreamStatus') }}</span>
           <p class="mt-0.5 text-gray-900 dark:text-dark-100">{{ detail.upstream_status_code }}</p>
         </div>
+        <UploadTimeoutProgress :detail="detail" />
       </div>
 
       <!-- Message -->
@@ -74,6 +75,7 @@
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import UploadTimeoutProgress from '@/components/common/UploadTimeoutProgress.vue'
 import { getMyErrorDetail } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
 import type { UserErrorRequestDetail } from '@/types'

@@ -1076,6 +1076,11 @@ func (state *opsCaptureWriterState) shouldCapture() bool {
 // - Streaming errors after the response has started (SSE) may still need explicit logging.
 func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// Snapshot the wire length before request decoding changes ContentLength.
+		declaredLength := c.Request.ContentLength
+		if declaredLength == 0 && c.Request.Body != nil && c.Request.Body != http.NoBody && c.GetHeader("Content-Length") == "" {
+			declaredLength = -1
+		}
 		originalWriter := c.Writer
 		w := acquireOpsCaptureWriter(originalWriter)
 		w.setContext(c)
@@ -1254,6 +1259,14 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		applyOpsLatencyFieldsFromContext(c, entry)
 		applyOpsUpstreamFieldsFromContext(c, entry)
+		if status == http.StatusRequestTimeout {
+			if received, ok := middleware2.UploadTimeoutBytes(c); ok {
+				entry.UploadBytesRead = &received
+				if declaredLength >= 0 {
+					entry.UploadContentLength = &declaredLength
+				}
+			}
+		}
 		if parsed.StreamFailure {
 			if message := strings.TrimSpace(parsed.Message); message != "" {
 				entry.UpstreamErrorMessage = &message

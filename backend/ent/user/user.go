@@ -65,6 +65,10 @@ const (
 	FieldTotalRecharged = "total_recharged"
 	// FieldRpmLimit holds the string denoting the rpm_limit field in the database.
 	FieldRpmLimit = "rpm_limit"
+	// FieldRequestUploadMbps holds the string denoting the request_upload_mbps field in the database.
+	FieldRequestUploadMbps = "request_upload_mbps"
+	// FieldUserUploadMbps holds the string denoting the user_upload_mbps field in the database.
+	FieldUserUploadMbps = "user_upload_mbps"
 	// EdgeAPIKeys holds the string denoting the api_keys edge name in mutations.
 	EdgeAPIKeys = "api_keys"
 	// EdgeRedeemCodes holds the string denoting the redeem_codes edge name in mutations.
@@ -221,6 +225,8 @@ var Columns = []string{
 	FieldBalanceNotifyExtraEmails,
 	FieldTotalRecharged,
 	FieldRpmLimit,
+	FieldRequestUploadMbps,
+	FieldUserUploadMbps,
 }
 
 var (
@@ -295,6 +301,14 @@ var (
 	DefaultTotalRecharged float64
 	// DefaultRpmLimit holds the default value on creation for the "rpm_limit" field.
 	DefaultRpmLimit int
+	// DefaultRequestUploadMbps holds the default value on creation for the "request_upload_mbps" field.
+	DefaultRequestUploadMbps int
+	// RequestUploadMbpsValidator is a validator for the "request_upload_mbps" field. It is called by the builders before save.
+	RequestUploadMbpsValidator func(int) error
+	// DefaultUserUploadMbps holds the default value on creation for the "user_upload_mbps" field.
+	DefaultUserUploadMbps int
+	// UserUploadMbpsValidator is a validator for the "user_upload_mbps" field. It is called by the builders before save.
+	UserUploadMbpsValidator func(int) error
 )
 
 // OrderOption defines the ordering options for the User queries.
@@ -428,6 +442,16 @@ func ByTotalRecharged(opts ...sql.OrderTermOption) OrderOption {
 // ByRpmLimit orders the results by the rpm_limit field.
 func ByRpmLimit(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldRpmLimit, opts...).ToFunc()
+}
+
+// ByRequestUploadMbps orders the results by the request_upload_mbps field.
+func ByRequestUploadMbps(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRequestUploadMbps, opts...).ToFunc()
+}
+
+// ByUserUploadMbps orders the results by the user_upload_mbps field.
+func ByUserUploadMbps(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUserUploadMbps, opts...).ToFunc()
 }
 
 // ByAPIKeysCount orders the results by api_keys count.

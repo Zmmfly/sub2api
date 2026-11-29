@@ -1309,7 +1309,9 @@ func (h *AccountHandler) Test(c *gin.Context) {
 
 	var req TestAccountRequest
 	// Allow empty body, model_id is optional
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil && response.RejectRequestBodyReadFailure(c) {
+		return
+	}
 
 	opts := service.AccountTestOptions{
 		ImageDataURL: req.ImageDataURL,
@@ -2428,6 +2430,9 @@ type GenerateAuthURLRequest struct {
 func (h *OAuthHandler) GenerateAuthURL(c *gin.Context) {
 	var req GenerateAuthURLRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if response.RejectRequestBodyReadFailure(c) {
+			return
+		}
 		// Allow empty body
 		req = GenerateAuthURLRequest{}
 	}
@@ -2446,6 +2451,9 @@ func (h *OAuthHandler) GenerateAuthURL(c *gin.Context) {
 func (h *OAuthHandler) GenerateSetupTokenURL(c *gin.Context) {
 	var req GenerateAuthURLRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if response.RejectRequestBodyReadFailure(c) {
+			return
+		}
 		// Allow empty body
 		req = GenerateAuthURLRequest{}
 	}
@@ -3276,6 +3284,9 @@ type BatchRefreshTierRequest struct {
 func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 	var req BatchRefreshTierRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if response.RejectRequestBodyReadFailure(c) {
+			return
+		}
 		req = BatchRefreshTierRequest{}
 	}
 

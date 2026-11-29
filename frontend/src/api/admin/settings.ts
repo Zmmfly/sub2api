@@ -11,6 +11,7 @@ import type {
   CustomMenuItem,
   LoginAgreementDocument,
   NotifyEmailEntry,
+  UploadRateDisplayMode,
 } from "@/types";
 import type { RechargeBonusTier } from "@/utils/rechargeBonus";
 
@@ -432,6 +433,8 @@ export interface SystemSettings {
   affiliate_rebate_duration_days: number;
   affiliate_rebate_per_invitee_cap: number;
   affiliate_admin_recharge_enabled: boolean;
+  request_throttle_enabled?: boolean;
+  upload_rate_display_mode?: UploadRateDisplayMode;
   default_concurrency: number;
   default_user_rpm_limit: number;
   default_subscriptions: DefaultSubscriptionSetting[];
@@ -791,6 +794,8 @@ export interface UpdateSettingsRequest {
   affiliate_rebate_duration_days?: number;
   affiliate_rebate_per_invitee_cap?: number;
   affiliate_admin_recharge_enabled?: boolean;
+  request_throttle_enabled?: boolean;
+  upload_rate_display_mode?: UploadRateDisplayMode;
   default_concurrency?: number;
   default_user_rpm_limit?: number;
   default_subscriptions?: DefaultSubscriptionSetting[];

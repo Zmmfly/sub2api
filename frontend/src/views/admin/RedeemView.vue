@@ -124,7 +124,7 @@
                     : 'badge-primary'
               ]"
             >
-              {{ t('admin.redeem.types.' + value) }}
+              {{ isUploadRate(value) ? t('requestThrottle.' + value) : t('admin.redeem.types.' + value) }}
             </span>
           </template>
 
@@ -137,6 +137,7 @@
                   >({{ row.group.name }})</span
                 >
               </template>
+              <template v-else-if="isUploadRate(row.type)">{{ value }} Mbps</template>
               <template v-else>{{ value }}</template>
             </span>
           </template>
@@ -287,7 +288,6 @@
               <label class="input-label">{{ t('admin.redeem.codeType') }}</label>
               <Select v-model="generateForm.type" :options="typeOptions" />
             </div>
-            <!-- 余额/并发类型：显示数值输入 -->
             <div v-if="generateForm.type !== 'subscription' && generateForm.type !== 'invitation'">
               <label class="input-label">
                 {{
@@ -295,12 +295,14 @@
                     ? t('admin.redeem.amount')
                     : t('admin.redeem.columns.value')
                 }}
+                <span v-if="isUploadRate(generateForm.type)">(Mbps)</span>
               </label>
               <input
                 v-model.number="generateForm.value"
                 type="number"
                 :step="generateForm.type === 'balance' ? '0.01' : '1'"
                 :min="generateForm.type === 'balance' ? '0.01' : '1'"
+                :max="isUploadRate(generateForm.type) ? maxUploadMbps : undefined"
                 required
                 class="input"
               />
@@ -612,6 +614,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { isUploadRate, isValidUploadMbps, uploadRateFields, maxUploadMbps } from '@/utils/requestThrottle'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
@@ -742,16 +745,14 @@ const columns = computed<Column[]>(() => [
 const typeOptions = computed(() => [
   { value: 'balance', label: t('admin.redeem.balance') },
   { value: 'concurrency', label: t('admin.redeem.concurrency') },
+  ...uploadRateFields.map(value => ({ value, label: t('requestThrottle.' + value) })),
   { value: 'subscription', label: t('admin.redeem.subscription') },
   { value: 'invitation', label: t('admin.redeem.invitation') }
 ])
 
 const filterTypeOptions = computed(() => [
   { value: '', label: t('admin.redeem.allTypes') },
-  { value: 'balance', label: t('admin.redeem.balance') },
-  { value: 'concurrency', label: t('admin.redeem.concurrency') },
-  { value: 'subscription', label: t('admin.redeem.subscription') },
-  { value: 'invitation', label: t('admin.redeem.invitation') }
+  ...typeOptions.value
 ])
 
 const filterStatusOptions = computed(() => [
@@ -1026,6 +1027,10 @@ const buildBatchUpdateFields = (): BatchUpdateRedeemCodeFields | null => {
 }
 
 const handleGenerateCodes = async () => {
+  if (isUploadRate(generateForm.type) && !isValidUploadMbps(generateForm.value)) {
+    appStore.showError(t('requestThrottle.invalid'))
+    return
+  }
   // 订阅类型必须选择分组
   if (generateForm.type === 'subscription' && !generateForm.group_id) {
     appStore.showError(t('admin.redeem.groupRequired'))

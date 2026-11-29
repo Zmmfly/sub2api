@@ -50,6 +50,8 @@ export interface BatchUpdateUserLimitsRequest {
   all?: boolean
   concurrency?: number
   rpm_limit?: number
+  request_upload_mbps?: number
+  user_upload_mbps?: number
 }
 
 export interface BatchUpdateUserLimitsResponse {
@@ -111,6 +113,20 @@ export async function list(
   return data
 }
 
+export async function getUploadRates(userIds: readonly number[], signal: AbortSignal): Promise<Record<string, number>> {
+  // Keep long numeric IDs below the endpoint's ID count and request target limits.
+  const batchSize = 400
+  const requests: Promise<Record<string, number>>[] = []
+  for (let start = 0; start < userIds.length; start += batchSize) {
+    const batch = userIds.slice(start, start + batchSize)
+    requests.push(apiClient.get<{ upload_mbps_by_user: Record<string, number> }>('/admin/users/upload-rates', {
+      params: { user_ids: batch.join(',') },
+      signal
+    }).then(({ data }) => data.upload_mbps_by_user))
+  }
+  return Object.assign({}, ...await Promise.all(requests))
+}
+
 /**
  * Get user by ID
  * @param id - User ID
@@ -137,6 +153,8 @@ export async function create(userData: {
   balance?: number
   concurrency?: number
   rpm_limit?: number
+  request_upload_mbps?: number
+  user_upload_mbps?: number
   allowed_groups?: number[] | null
 }): Promise<AdminUser> {
   const { data } = await apiClient.post<AdminUser>('/admin/users', userData)
@@ -196,7 +214,7 @@ export async function updateConcurrency(id: number, concurrency: number): Promis
   return update(id, { concurrency })
 }
 
-/** Overwrite concurrency and/or RPM limits for multiple users in one request. */
+/** Overwrite selected limits for multiple users in one request. */
 export async function batchUpdateLimits(
   request: BatchUpdateUserLimitsRequest
 ): Promise<BatchUpdateUserLimitsResponse> {
@@ -432,6 +450,7 @@ export async function resetPlatformQuotaWindow(
 
 export const usersAPI = {
   list,
+  getUploadRates,
   getById,
   create,
   update,

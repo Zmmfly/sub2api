@@ -774,10 +774,28 @@ export default {
     }
   },
 
+  requestThrottle: {
+    title: 'Request throttling',
+    request_upload_mbps: 'Per-request upload limit',
+    user_upload_mbps: 'User-wide upload limit',
+    hint: 'Limit upload bandwidth. Both limits default to 2 Mbps when enabled. Concurrent uploads by the same user share the user-wide limit.',
+    invalid: 'Enter a positive whole number of Mbps.',
+    liveRate: 'Live upload rate',
+    displayMode: 'Live upload rate display',
+    displayWhenThrottled: 'Show only when request throttling is on',
+    displayHidden: 'Hide',
+    displayAlways: 'Always show',
+    liveRateHint: 'Average upload rate over the last 3 seconds across all of this user’s connections to the gateway.',
+    liveRateUnavailable: 'Live upload rate unavailable',
+    uploadProgress: 'Upload progress',
+    uploadReceivedOfTotal: 'Received {received} of {total}',
+    uploadReceivedUnknownSize: 'Received {received}, total size unknown',
+  },
+
   // Redeem
   redeem: {
     title: 'Redeem Code',
-    description: 'Enter your redeem code to add balance or increase concurrency',
+    description: 'Enter a redeem code to add balance, increase concurrency, or raise an upload limit',
     currentBalance: 'Current Balance',
     concurrency: 'Concurrency',
     requests: 'requests',
@@ -794,7 +812,7 @@ export default {
     newConcurrency: 'New Concurrency',
     aboutCodes: 'About Redeem Codes',
     codeRule1: 'Each code can only be used once',
-    codeRule2: 'Codes may add balance, increase concurrency, or grant trial access',
+    codeRule2: 'Codes can add balance, increase concurrency, raise a per-request or user-wide upload limit, or grant a subscription',
     codeRule3: 'Contact support if you have issues redeeming a code',
     codeRule4: 'Balance and concurrency updates are immediate',
     recentActivity: 'Recent Activity',

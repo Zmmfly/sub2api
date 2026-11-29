@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { ref } from 'vue'
 
 import type { AdminUser } from '@/types'
 import UsersView from '../UsersView.vue'
 
 const {
   listUsers,
+  getUploadRates,
   toggleStatus,
   deleteUser,
   showError,
@@ -16,6 +18,7 @@ const {
   getBatchUserAttributes
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
+  getUploadRates: vi.fn(),
   toggleStatus: vi.fn(),
   deleteUser: vi.fn(),
   showError: vi.fn(),
@@ -30,6 +33,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     users: {
       list: listUsers,
+      getUploadRates,
       toggleStatus,
       delete: deleteUser
     },
@@ -46,8 +50,11 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
+const showLiveUploadRate = ref(true)
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
+    get showLiveUploadRate() { return showLiveUploadRate.value },
+    fetchPublicSettings: vi.fn(),
     showError,
     showSuccess
   })
@@ -108,6 +115,9 @@ const DataTableStub = {
       </template>
       <div v-for="row in data" :key="row.id">
         <slot name="cell-last_used_at" :value="row.last_used_at" :row="row" />
+        <div v-if="columns.some(col => col.key === 'upload_rate')" :data-test="'upload-rate-' + row.id">
+          <slot name="cell-upload_rate" :row="row" />
+        </div>
         <div :data-test="'actions-' + row.id"><slot name="cell-actions" :row="row" /></div>
       </div>
     </div>
@@ -181,8 +191,10 @@ describe('admin UsersView', () => {
   beforeEach(() => {
     vi.useRealTimers()
     localStorage.clear()
+    showLiveUploadRate.value = true
 
     listUsers.mockReset()
+    getUploadRates.mockReset().mockResolvedValue({})
     toggleStatus.mockReset()
     deleteUser.mockReset()
     showError.mockReset()
@@ -207,6 +219,103 @@ describe('admin UsersView', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('hides the rate column and its picker entry site-wide while preserving personal column preferences', async () => {
+    vi.useFakeTimers()
+    showLiveUploadRate.value = false
+    const wrapper = mountBulkDeleteView()
+    try {
+      await flushPromises()
+      await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
+      const rateToggle = () => wrapper.findAll('button').find(button => button.text() === 'requestThrottle.liveRate')
+      expect(rateToggle()).toBeUndefined()
+      expect(wrapper.find('[data-test^="upload-rate-"]').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(getUploadRates).not.toHaveBeenCalled()
+
+      showLiveUploadRate.value = true
+      await flushPromises()
+      expect(wrapper.find('[data-test^="upload-rate-"]').exists()).toBe(true)
+      expect(getUploadRates).toHaveBeenCalledTimes(1)
+      await rateToggle()!.trigger('click')
+      showLiveUploadRate.value = false
+      await flushPromises()
+      showLiveUploadRate.value = true
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(rateToggle()).toBeDefined()
+      expect(wrapper.find('[data-test^="upload-rate-"]').exists()).toBe(false)
+      expect(getUploadRates).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('refreshes actual upload rates without reloading users and distinguishes missing data from idle', async () => {
+    vi.useFakeTimers()
+    listUsers.mockResolvedValue({ items: [createAdminUser({ id: 42 }), createAdminUser({ id: 43 })], total: 2, pages: 1 })
+    getUploadRates.mockResolvedValueOnce({ 42: 1.63, 43: 0 }).mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ 42: 0, 43: 2.5 })
+    const wrapper = mountBulkDeleteView()
+    try {
+      await flushPromises()
+      expect(getUploadRates).toHaveBeenCalledWith([42, 43], expect.any(AbortSignal))
+      expect(wrapper.get('[data-test="upload-rate-42"]').text()).toBe('1.63 Mbps')
+      expect(wrapper.get('[data-test="upload-rate-43"]').text()).toBe('0 Mbps')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.get('[data-test="upload-rate-42"]').text()).toBe('—')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(wrapper.get('[data-test="upload-rate-42"]').text()).toBe('0 Mbps')
+      expect(wrapper.get('[data-test="upload-rate-43"]').text()).toBe('2.5 Mbps')
+      expect(listUsers).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('cancels old page measurements and stops polling a hidden column', async () => {
+    vi.useFakeTimers()
+    listUsers.mockImplementation(async (page: number) => ({ items: [createAdminUser({ id: page === 1 ? 42 : 43 })], total: 2, pages: 2 }))
+    let finishOldPage!: (rates: Record<string, number>) => void
+    getUploadRates.mockImplementationOnce(() => new Promise(resolve => { finishOldPage = resolve })).mockResolvedValue({ 43: 0.8 })
+    const wrapper = mountBulkDeleteView()
+    try {
+      await flushPromises()
+      const firstSignal: AbortSignal = getUploadRates.mock.calls[0][1]
+      await wrapper.get('[data-test="next-page"]').trigger('click')
+      await flushPromises()
+      expect(firstSignal.aborted).toBe(true)
+      expect(getUploadRates).toHaveBeenLastCalledWith([43], expect.any(AbortSignal))
+      finishOldPage({ 42: 5 })
+      await flushPromises()
+      expect(wrapper.get('[data-test="upload-rate-43"]').text()).toBe('0.8 Mbps')
+
+      await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
+      const rateToggle = wrapper.findAll('button').find(button => button.text() === 'requestThrottle.liveRate')!
+      await rateToggle.trigger('click')
+      const callsWhenHidden = getUploadRates.mock.calls.length
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(wrapper.find('[data-test="upload-rate-43"]').exists()).toBe(false)
+      expect(getUploadRates).toHaveBeenCalledTimes(callsWhenHidden)
+      await rateToggle.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-test="upload-rate-43"]').text()).toBe('0.8 Mbps')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('skips the protected live endpoint for a restricted user list without users.read', async () => {
+    vi.useFakeTimers()
+    listUsers.mockResolvedValue({ items: [{ id: 42, balance: 100 }], total: 1, pages: 1 })
+    const wrapper = mountBulkDeleteView()
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(getUploadRates).not.toHaveBeenCalled()
+      expect(wrapper.get('[data-test="upload-rate-42"]').text()).toBe('—')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('cancels bulk deletion without deleting or clearing selected users', async () => {
@@ -400,6 +509,7 @@ describe('admin UsersView', () => {
       }),
       expect.any(Object)
     )
+    wrapper.unmount()
   })
 
   it('clears usage current-page sort when switching to last_used_at server sort', async () => {
@@ -495,6 +605,7 @@ describe('admin UsersView', () => {
       }),
       expect.any(Object)
     )
+    wrapper.unmount()
   })
 
   it('keeps selected user IDs across pages and clears them after a successful bulk update', async () => {
@@ -571,5 +682,6 @@ describe('admin UsersView', () => {
     expect(wrapper.get('[data-test="row-order"]').text()).toBe('refreshed-page-two@example.com')
     expect(wrapper.find('[data-test="bulk-edit-limits"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="selected-keys"]').text()).toBe('')
+    wrapper.unmount()
   })
 })

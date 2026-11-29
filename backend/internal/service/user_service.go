@@ -95,17 +95,19 @@ type UserListFilters struct {
 // 注意这里没有 balance / total_recharged：余额只能经由 AdjustBalance、
 // SetBalance、UpdateBalance、DeductBalance 等原子接口修改，Update 永远不碰它们。
 type UserUpdateFields struct {
-	Email        bool
-	Username     bool
-	Notes        bool
-	PasswordHash bool
-	Role         bool
-	Status       bool
-	Concurrency  bool
-	RPMLimit     bool
-	SignupSource bool
-	LastLoginAt  bool
-	LastActiveAt bool
+	Email             bool
+	Username          bool
+	Notes             bool
+	PasswordHash      bool
+	Role              bool
+	Status            bool
+	Concurrency       bool
+	RPMLimit          bool
+	RequestUploadMbps bool
+	UserUploadMbps    bool
+	SignupSource      bool
+	LastLoginAt       bool
+	LastActiveAt      bool
 	// BalanceNotifySettings 覆盖 balance_notify_enabled / _threshold_type / _threshold。
 	BalanceNotifySettings bool
 	// BalanceNotifyExtraEmails 与上一项分开，避免"改通知阈值"覆盖并发的"加通知邮箱"。
@@ -163,7 +165,7 @@ type UserRepository interface {
 	UpdateConcurrency(ctx context.Context, id int64, amount int) error
 	BatchSetConcurrency(ctx context.Context, userIDs []int64, value int) (int, error)
 	BatchAddConcurrency(ctx context.Context, userIDs []int64, delta int) (int, error)
-	BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error)
+	BatchUpdateLimits(ctx context.Context, userIDs []int64, limits UserLimitUpdates) (int, error)
 	ExistsByEmail(ctx context.Context, email string) (bool, error)
 	// ExistsByEmailAlias 判断是否已有账号与该邮箱指向同一收件箱（+别名 / Gmail 点号 /
 	// FQDN 根点变体，见 NormalizeEmailForAliasDedup）。用于注册与发送验证码前的查重。
@@ -195,6 +197,7 @@ type RegistrationEmailDomainRepository interface {
 type RedeemUserAdjustmentRepository interface {
 	ApplyRedeemBalanceAdjustment(ctx context.Context, id int64, delta float64) error
 	ApplyRedeemConcurrencyAdjustment(ctx context.Context, id int64, delta int) error
+	AddRedeemUploadMbps(ctx context.Context, id int64, codeType string, delta int) error
 }
 
 type UserAuthIdentityRecord struct {
@@ -1056,6 +1059,22 @@ func (s *UserService) GetByID(ctx context.Context, id int64) (*User, error) {
 	if err := s.hydrateUserAvatar(ctx, user); err != nil {
 		return nil, fmt.Errorf("get user avatar: %w", err)
 	}
+	return user, nil
+}
+
+// GetUserForPanelAuth reads current user identity and configuration for authenticated requests.
+func (s *UserService) GetUserForPanelAuth(ctx context.Context, id int64) (*User, error) {
+	repo, ok := s.userRepo.(interface {
+		GetUserForPanelAuth(context.Context, int64) (*User, error)
+	})
+	if !ok {
+		return s.GetByID(ctx, id)
+	}
+	user, err := repo.GetUserForPanelAuth(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("load panel authentication user: %w", err)
+	}
+	normalizeLoadedUserTokenVersion(user)
 	return user, nil
 }
 

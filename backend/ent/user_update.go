@@ -446,6 +446,48 @@ func (_u *UserUpdate) AddRpmLimit(v int) *UserUpdate {
 	return _u
 }
 
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (_u *UserUpdate) SetRequestUploadMbps(v int) *UserUpdate {
+	_u.mutation.ResetRequestUploadMbps()
+	_u.mutation.SetRequestUploadMbps(v)
+	return _u
+}
+
+// SetNillableRequestUploadMbps sets the "request_upload_mbps" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableRequestUploadMbps(v *int) *UserUpdate {
+	if v != nil {
+		_u.SetRequestUploadMbps(*v)
+	}
+	return _u
+}
+
+// AddRequestUploadMbps adds value to the "request_upload_mbps" field.
+func (_u *UserUpdate) AddRequestUploadMbps(v int) *UserUpdate {
+	_u.mutation.AddRequestUploadMbps(v)
+	return _u
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (_u *UserUpdate) SetUserUploadMbps(v int) *UserUpdate {
+	_u.mutation.ResetUserUploadMbps()
+	_u.mutation.SetUserUploadMbps(v)
+	return _u
+}
+
+// SetNillableUserUploadMbps sets the "user_upload_mbps" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableUserUploadMbps(v *int) *UserUpdate {
+	if v != nil {
+		_u.SetUserUploadMbps(*v)
+	}
+	return _u
+}
+
+// AddUserUploadMbps adds value to the "user_upload_mbps" field.
+func (_u *UserUpdate) AddUserUploadMbps(v int) *UserUpdate {
+	_u.mutation.AddUserUploadMbps(v)
+	return _u
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_u *UserUpdate) AddAPIKeyIDs(ids ...int64) *UserUpdate {
 	_u.mutation.AddAPIKeyIDs(ids...)
@@ -993,6 +1035,16 @@ func (_u *UserUpdate) check() error {
 			return &ValidationError{Name: "signup_source", err: fmt.Errorf(`ent: validator failed for field "User.signup_source": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.RequestUploadMbps(); ok {
+		if err := user.RequestUploadMbpsValidator(v); err != nil {
+			return &ValidationError{Name: "request_upload_mbps", err: fmt.Errorf(`ent: validator failed for field "User.request_upload_mbps": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.UserUploadMbps(); ok {
+		if err := user.UserUploadMbpsValidator(v); err != nil {
+			return &ValidationError{Name: "user_upload_mbps", err: fmt.Errorf(`ent: validator failed for field "User.user_upload_mbps": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -1115,6 +1167,18 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.AddedRpmLimit(); ok {
 		_spec.AddField(user.FieldRpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.RequestUploadMbps(); ok {
+		_spec.SetField(user.FieldRequestUploadMbps, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedRequestUploadMbps(); ok {
+		_spec.AddField(user.FieldRequestUploadMbps, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.UserUploadMbps(); ok {
+		_spec.SetField(user.FieldUserUploadMbps, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedUserUploadMbps(); ok {
+		_spec.AddField(user.FieldUserUploadMbps, field.TypeInt, value)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -2139,6 +2203,48 @@ func (_u *UserUpdateOne) AddRpmLimit(v int) *UserUpdateOne {
 	return _u
 }
 
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (_u *UserUpdateOne) SetRequestUploadMbps(v int) *UserUpdateOne {
+	_u.mutation.ResetRequestUploadMbps()
+	_u.mutation.SetRequestUploadMbps(v)
+	return _u
+}
+
+// SetNillableRequestUploadMbps sets the "request_upload_mbps" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableRequestUploadMbps(v *int) *UserUpdateOne {
+	if v != nil {
+		_u.SetRequestUploadMbps(*v)
+	}
+	return _u
+}
+
+// AddRequestUploadMbps adds value to the "request_upload_mbps" field.
+func (_u *UserUpdateOne) AddRequestUploadMbps(v int) *UserUpdateOne {
+	_u.mutation.AddRequestUploadMbps(v)
+	return _u
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (_u *UserUpdateOne) SetUserUploadMbps(v int) *UserUpdateOne {
+	_u.mutation.ResetUserUploadMbps()
+	_u.mutation.SetUserUploadMbps(v)
+	return _u
+}
+
+// SetNillableUserUploadMbps sets the "user_upload_mbps" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableUserUploadMbps(v *int) *UserUpdateOne {
+	if v != nil {
+		_u.SetUserUploadMbps(*v)
+	}
+	return _u
+}
+
+// AddUserUploadMbps adds value to the "user_upload_mbps" field.
+func (_u *UserUpdateOne) AddUserUploadMbps(v int) *UserUpdateOne {
+	_u.mutation.AddUserUploadMbps(v)
+	return _u
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_u *UserUpdateOne) AddAPIKeyIDs(ids ...int64) *UserUpdateOne {
 	_u.mutation.AddAPIKeyIDs(ids...)
@@ -2699,6 +2805,16 @@ func (_u *UserUpdateOne) check() error {
 			return &ValidationError{Name: "signup_source", err: fmt.Errorf(`ent: validator failed for field "User.signup_source": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.RequestUploadMbps(); ok {
+		if err := user.RequestUploadMbpsValidator(v); err != nil {
+			return &ValidationError{Name: "request_upload_mbps", err: fmt.Errorf(`ent: validator failed for field "User.request_upload_mbps": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.UserUploadMbps(); ok {
+		if err := user.UserUploadMbpsValidator(v); err != nil {
+			return &ValidationError{Name: "user_upload_mbps", err: fmt.Errorf(`ent: validator failed for field "User.user_upload_mbps": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -2838,6 +2954,18 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 	}
 	if value, ok := _u.mutation.AddedRpmLimit(); ok {
 		_spec.AddField(user.FieldRpmLimit, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.RequestUploadMbps(); ok {
+		_spec.SetField(user.FieldRequestUploadMbps, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedRequestUploadMbps(); ok {
+		_spec.AddField(user.FieldRequestUploadMbps, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.UserUploadMbps(); ok {
+		_spec.SetField(user.FieldUserUploadMbps, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedUserUploadMbps(); ok {
+		_spec.AddField(user.FieldUserUploadMbps, field.TypeInt, value)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{

@@ -262,6 +262,12 @@ export async function getDashboardStats(): Promise<UserDashboardStats> {
   return data
 }
 
+/** Authenticated user's aggregate inbound bandwidth over the last three seconds. */
+export async function getDashboardUploadRate(signal: AbortSignal): Promise<number> {
+  const { data } = await apiClient.get<{ upload_mbps: number }>('/usage/dashboard/upload-rate', { signal })
+  return data.upload_mbps
+}
+
 /**
  * Get user usage trend data
  * @param params - Query parameters for filtering
@@ -379,6 +385,7 @@ export const usageAPI = {
   getById,
   // Dashboard
   getDashboardStats,
+  getDashboardUploadRate,
   getDashboardTrend,
   getDashboardModels,
   getMyApiKeyDailyUsage,

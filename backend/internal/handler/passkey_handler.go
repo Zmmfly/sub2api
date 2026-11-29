@@ -65,10 +65,12 @@ type passkeyPasswordRequest struct {
 	Password string `json:"password"`
 }
 
-func bindPasskeyPassword(c *gin.Context) string {
+func bindPasskeyPassword(c *gin.Context) (string, bool) {
 	var req passkeyPasswordRequest
-	_ = c.ShouldBindJSON(&req)
-	return req.Password
+	if err := c.ShouldBindJSON(&req); err != nil && response.RejectRequestBodyReadFailure(c) {
+		return "", false
+	}
+	return req.Password, true
 }
 
 const passkeyFinishBodyMaxBytes = 64 * 1024
@@ -133,7 +135,11 @@ func (h *PasskeyHandler) BeginRegistration(c *gin.Context) {
 		response.Unauthorized(c, "User not authenticated")
 		return
 	}
-	creation, token, err := h.passkeys.BeginRegistration(c.Request.Context(), subject.UserID, bindPasskeyPassword(c))
+	password, ok := bindPasskeyPassword(c)
+	if !ok {
+		return
+	}
+	creation, token, err := h.passkeys.BeginRegistration(c.Request.Context(), subject.UserID, password)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -205,7 +211,11 @@ func (h *PasskeyHandler) Delete(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.passkeys.Delete(c.Request.Context(), subject.UserID, credentialID, bindPasskeyPassword(c)); err != nil {
+	password, ok := bindPasskeyPassword(c)
+	if !ok {
+		return
+	}
+	if err := h.passkeys.Delete(c.Request.Context(), subject.UserID, credentialID, password); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}

@@ -1,11 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 
 import RedeemView from '../RedeemView.vue'
 
-const { listRedeemCodes, batchUpdateRedeemCodes, getAllGroups, showSuccess, showError, showInfo } =
+const { listRedeemCodes, generateCodes, exportCodes, batchUpdateRedeemCodes, getAllGroups, showSuccess, showError, showInfo } =
   vi.hoisted(() => ({
     listRedeemCodes: vi.fn(),
+    generateCodes: vi.fn(),
+    exportCodes: vi.fn(),
     batchUpdateRedeemCodes: vi.fn(),
     getAllGroups: vi.fn(),
     showSuccess: vi.fn(),
@@ -17,11 +19,11 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     redeem: {
       list: listRedeemCodes,
-      generate: vi.fn(),
+      generate: generateCodes,
       delete: vi.fn(),
       batchDelete: vi.fn(),
       batchUpdate: batchUpdateRedeemCodes,
-      exportCodes: vi.fn()
+      exportCodes
     },
     groups: {
       getAll: getAllGroups
@@ -99,12 +101,40 @@ const SelectStub = {
   `
 }
 
-describe('admin RedeemView batch update', () => {
+const mountRedeem = () => mount(RedeemView, {
+  attachTo: document.body,
+  global: {
+    stubs: {
+      AppLayout: { template: '<div><slot /></div>' },
+      TablePageLayout: {
+        template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+      },
+      DataTable: DataTableStub,
+      Pagination: true,
+      ConfirmDialog: true,
+      Select: SelectStub,
+      GroupBadge: true,
+      GroupOptionItem: true,
+      Icon: true,
+      Teleport: true
+    }
+  }
+})
+
+enableAutoUnmount(afterEach)
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('admin RedeemView', () => {
   beforeEach(() => {
     localStorage.clear()
     document.body.innerHTML = ''
 
     listRedeemCodes.mockReset()
+    generateCodes.mockReset()
+    exportCodes.mockReset()
     batchUpdateRedeemCodes.mockReset()
     getAllGroups.mockReset()
     showSuccess.mockReset()
@@ -146,25 +176,7 @@ describe('admin RedeemView batch update', () => {
   })
 
   it('submits only checked fields for selected redeem codes', async () => {
-    const wrapper = mount(RedeemView, {
-      attachTo: document.body,
-      global: {
-        stubs: {
-          AppLayout: { template: '<div><slot /></div>' },
-          TablePageLayout: {
-            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
-          },
-          DataTable: DataTableStub,
-          Pagination: true,
-          ConfirmDialog: true,
-          Select: SelectStub,
-          GroupBadge: true,
-          GroupOptionItem: true,
-          Icon: true,
-          Teleport: true
-        }
-      }
-    })
+    const wrapper = mountRedeem()
 
     await flushPromises()
     await wrapper.findAll('[data-test="select-code"]')[0].setValue(true)
@@ -183,5 +195,55 @@ describe('admin RedeemView batch update', () => {
       notes: 'maintenance'
     })
     expect(showSuccess).toHaveBeenCalledWith('admin.redeem.batchUpdateSuccess')
+  })
+
+  it.each(['request_upload_mbps', 'user_upload_mbps'])('generates, displays, filters and exports %s codes', async (type) => {
+    const code = { id: 4, code: 'UPLOAD-7', type, value: 7, status: 'unused' }
+    listRedeemCodes.mockResolvedValue({ items: [code], total: 1, page: 1, page_size: 20, pages: 1 })
+    generateCodes.mockResolvedValue([code])
+    const csv = new Blob([`code,type,value\nUPLOAD-7,${type},7.00`], { type: 'text/csv' })
+    exportCodes.mockResolvedValue(csv)
+    const createObjectURL = vi.fn(() => 'blob:upload-codes')
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = vi.fn()
+    })
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    const wrapper = mountRedeem()
+    await flushPromises()
+    expect(wrapper.get('tbody tr').text()).toContain(`requestThrottle.${type}`)
+    expect(wrapper.get('tbody tr').text()).toContain('7 Mbps')
+    const clickAction = async (name: string) => {
+      const button = wrapper.findAll('button').find(button => button.text() === name)!
+      await button.trigger('click')
+      await flushPromises()
+    }
+
+    const filter = wrapper.get('select')
+    expect(filter.get(`option[value="${type}"]`).text()).toBe(`requestThrottle.${type}`)
+    await filter.setValue(type)
+    await flushPromises()
+    expect(listRedeemCodes.mock.lastCall?.[2].type).toBe(type)
+    await clickAction('admin.redeem.exportCsv')
+    expect(exportCodes).toHaveBeenCalledWith(expect.objectContaining({ type }))
+    expect(createObjectURL).toHaveBeenCalledWith(csv)
+
+    await clickAction('admin.redeem.generateCodes')
+    const select = wrapper.get('form select')
+    expect(select.get(`option[value="${type}"]`).text()).toBe(`requestThrottle.${type}`)
+    await select.get(`option[value="${type}"]`).setValue()
+    const form = wrapper.get('form')
+    expect(form.text()).toContain('(Mbps)')
+    const value = form.get('input[type="number"]')
+    await value.setValue('1.5')
+    await form.trigger('submit')
+    expect(generateCodes).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('requestThrottle.invalid')
+    await value.setValue('7')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(generateCodes).toHaveBeenCalledWith(1, type, 7, undefined, undefined, undefined)
+    expect(wrapper.get('textarea').element.value).toBe(code.code)
   })
 })

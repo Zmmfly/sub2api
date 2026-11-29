@@ -1,12 +1,12 @@
 const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'] as const
 const BANDWIDTH_UNITS = ['bps', 'kbps', 'Mbps', 'Gbps', 'Tbps', 'Pbps', 'Ebps'] as const
 
-const isKnownByteCount = (bytes: number | null | undefined): bytes is number =>
-  typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0
+const isKnownMeasurement = (value: number | null | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0
 
 /** Format measured HTTP body bytes; missing observations must not become zero. */
 export function formatTrafficBytes(bytes: number | null | undefined): string {
-  if (!isKnownByteCount(bytes)) return '—'
+  if (!isKnownMeasurement(bytes)) return '—'
 
   let value = bytes
   let unit = 0
@@ -28,7 +28,7 @@ export function formatTrafficBandwidth(
   bytes: number | null | undefined,
   durationSeconds: number | null | undefined,
 ): string {
-  if (!isKnownByteCount(bytes) || typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+  if (!isKnownMeasurement(bytes) || typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
     return '—'
   }
 
@@ -46,6 +46,13 @@ export function formatTrafficBandwidth(
     unit += 1
   }
   return `${Number(value.toFixed(2))} ${BANDWIDTH_UNITS[unit]}`
+}
+
+/** Display the same Mbps unit for an active upload, a low rate and an idle account. */
+export function formatUploadMbps(mbps: number | null | undefined): string {
+  if (!isKnownMeasurement(mbps)) return '—'
+  if (mbps > 0 && mbps < 0.01) return '< 0.01 Mbps'
+  return `${Number(mbps.toFixed(2))} Mbps`
 }
 
 /**
@@ -68,7 +75,7 @@ export function formatTrafficCompressionRate(
   originalBytes: number | null | undefined,
   actualBytes: number | null | undefined,
 ): string {
-  if (!isKnownByteCount(originalBytes) || originalBytes === 0 || !isKnownByteCount(actualBytes)) {
+  if (!isKnownMeasurement(originalBytes) || originalBytes === 0 || !isKnownMeasurement(actualBytes)) {
     return '—'
   }
   const rate = (1 - actualBytes / originalBytes) * 100

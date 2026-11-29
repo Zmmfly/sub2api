@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -74,6 +75,18 @@ func (r *failingReader) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return 0, r.err
+}
+
+func TestRequestBodyReadLogReportsUploadCoordinatorFailure(t *testing.T) {
+	req, logs := observedRequest(t, &failingReader{err: fmt.Errorf("%w: %s", uploadrate.ErrUnavailable, bodyErrSecret)}, "")
+	_, err := ReadRequestBodyWithPrealloc(req)
+	if !errors.Is(err, uploadrate.ErrUnavailable) {
+		t.Fatalf("expected upload coordinator failure, got %v", err)
+	}
+	fields := requireOneIngressLog(t, logs, RequestBodyReadErrorUploadUnavailable, "identity")
+	if status := fields["status"]; status != int64(http.StatusServiceUnavailable) {
+		t.Fatalf("expected status 503, got %v", status)
+	}
 }
 
 func TestRequestBodyReadErrorKind(t *testing.T) {

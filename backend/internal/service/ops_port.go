@@ -98,6 +98,9 @@ type OpsInsertErrorLogInput struct {
 
 	ErrorMessage string
 	ErrorBody    string
+	// Encoded bytes received and the declared length of a timed-out upload.
+	UploadBytesRead     *int64
+	UploadContentLength *int64
 
 	ErrorSource string
 	ErrorOwner  string

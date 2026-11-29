@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -195,13 +196,19 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 		// 捕获请求体（读出后回填，避免影响后续 ShouldBindJSON）。
 		// 只读取脱敏解析上限内的字节，超出部分与已读部分拼接回填，
 		// 避免大体积导入请求被完整复制进内存两次。
+		start := time.Now()
 		var bodyRedacted string
 		if _, omit := auditBodyOmittedRoutes[routeKey]; omit {
 			bodyRedacted = "<credential-bearing body omitted>"
 		} else if c.Request.Body != nil && c.Request.Method != "GET" {
 			orig := c.Request.Body
 			raw, err := io.ReadAll(io.LimitReader(orig, service.AuditRequestBodyCaptureLimit+1))
-			if err == nil {
+			if err != nil {
+				// Do not let a mutation run with a truncated body after the audit read fails.
+				response.RecordRequestBodyReadError(c, err)
+				response.BadRequest(c, "Failed to read request body")
+				c.Abort()
+			} else {
 				c.Request.Body = &restoredBody{
 					Reader: io.MultiReader(bytes.NewReader(raw), orig),
 					closer: orig,
@@ -210,7 +217,6 @@ func NewAuditLogMiddleware(auditService *service.AuditLogService) AuditLogMiddle
 			}
 		}
 
-		start := time.Now()
 		c.Next()
 
 		if c.GetBool(auditCtxKeySkip) {

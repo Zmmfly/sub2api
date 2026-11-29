@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	coderws "github.com/coder/websocket"
 )
 
@@ -55,6 +56,10 @@ func readOpenAIWSClientMessageMetered(
 	if controlCtx == nil {
 		controlCtx = context.Background()
 	}
+	var idleClock *wsUploadIdleClock
+	if timeout > 0 {
+		idleClock = meter.trackUploadIdle(uploadrate.ProgressFromContext(controlCtx))
+	}
 
 	readDone := make(chan openAIWSClientReadResult, 1)
 	meter.beforeRead()
@@ -64,11 +69,15 @@ func readOpenAIWSClientMessageMetered(
 		readDone <- openAIWSClientReadResult{messageType: messageType, payload: payload, err: err}
 	}()
 
+	var startedAt time.Time
 	var timer *time.Timer
 	var timeoutCh <-chan time.Time
 	startTimeout := func() {
 		if timeout <= 0 || (timeoutActive != nil && !timeoutActive()) {
 			return
+		}
+		if idleClock != nil {
+			startedAt = idleClock.now()
 		}
 		if timer == nil {
 			timer = time.NewTimer(timeout)
@@ -106,6 +115,10 @@ func readOpenAIWSClientMessageMetered(
 		case <-timeoutStart:
 			startTimeout()
 		case <-timeoutCh:
+			if remaining := idleClock.remaining(startedAt, timeout); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
 			return closeAndJoin(timeoutStatus, timeoutReason, context.DeadlineExceeded)
 		case <-controlCtx.Done():
 			cause := context.Cause(controlCtx)

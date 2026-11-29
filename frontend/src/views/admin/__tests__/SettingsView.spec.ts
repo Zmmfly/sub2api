@@ -743,6 +743,68 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
+  it("updates request throttling only when the administrator changes it", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openUsersTab(wrapper);
+    const toggle = wrapper.get<HTMLInputElement>('[data-test="request-throttle-enabled"]');
+    expect(toggle.isVisible()).toBe(true);
+    expect(toggle.element.checked).toBe(false);
+
+    await toggle.setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.lastCall?.[0].request_throttle_enabled).toBe(true);
+    expect(toggle.element.checked).toBe(true);
+
+    updateSettings.mockResolvedValueOnce({ ...baseSettingsResponse, request_throttle_enabled: false });
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("request_throttle_enabled");
+    expect(toggle.element.checked).toBe(false);
+    wrapper.unmount();
+
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, request_throttle_enabled: true });
+    const reopened = mountView();
+    await flushPromises();
+    await openUsersTab(reopened);
+    const loadedToggle = reopened.get<HTMLInputElement>('[data-test="request-throttle-enabled"]');
+    expect(loadedToggle.element.checked).toBe(true);
+    await loadedToggle.setValue(false);
+    await reopened.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.lastCall?.[0].request_throttle_enabled).toBe(false);
+    reopened.unmount();
+  });
+
+  it("saves upload rate visibility independently of request throttling", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openUsersTab(wrapper);
+    const select = wrapper.get<HTMLSelectElement>("#upload-rate-display-mode");
+    expect(select.element.value).toBe("always");
+    expect(Array.from(select.element.options, (option) => option.value)).toEqual(["when_throttled", "hidden", "always"]);
+    expect(select.element.disabled).toBe(false);
+
+    for (const mode of ["when_throttled", "hidden", "always"]) {
+      await select.setValue(mode);
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(updateSettings.mock.lastCall?.[0].upload_rate_display_mode).toBe(mode);
+      expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("request_throttle_enabled");
+      expect(select.element.value).toBe(mode);
+    }
+    expect(fetchPublicSettings).toHaveBeenCalledWith(true);
+
+    updateSettings.mockResolvedValueOnce({ ...baseSettingsResponse, upload_rate_display_mode: "hidden" });
+    await wrapper.get('[data-test="request-throttle-enabled"]').setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("upload_rate_display_mode");
+    expect(select.element.value).toBe("hidden");
+    wrapper.unmount();
+  });
+
   it("loads and saves the open button visibility for each custom menu", async () => {
     const menuItems = [
       { id: "docs", label: "Docs", url: "https://example.com/docs", icon_svg: "", visibility: "user", sort_order: 0 },

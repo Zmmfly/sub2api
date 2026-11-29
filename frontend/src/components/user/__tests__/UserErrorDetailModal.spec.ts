@@ -26,6 +26,18 @@ async function open() {
 }
 
 describe('user error detail requests', () => {
+  it('shows measured upload progress and clears it when the next error has no measurement', async () => {
+    getDetail.mockResolvedValueOnce({ ...detail('model'), status_code: 408, upload_bytes_read: 0 })
+    const wrapper = await open()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="upload-timeout-progress"]').text()).toContain('requestThrottle.uploadReceivedUnknownSize')
+
+    getDetail.mockResolvedValueOnce({ ...detail('model'), status_code: 408, upstream_status_code: 408 })
+    await wrapper.setProps({ errorId: 2 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="upload-timeout-progress"]').exists()).toBe(false)
+  })
+
   it('keeps the newer detail when an earlier request finishes last', async () => {
     const old = deferred(); const current = deferred()
     getDetail.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)

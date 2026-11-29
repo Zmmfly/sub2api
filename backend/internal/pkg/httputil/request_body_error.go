@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/traffic"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"go.uber.org/zap"
 )
 
@@ -61,6 +62,8 @@ func RequestBodyReadErrorKind(err error) string {
 		return RequestBodyErrorKindMaxBytes
 	case errors.Is(err, ErrRequestBodyMemoryBudget):
 		return RequestBodyErrorKindCapacity
+	case errors.Is(err, uploadrate.ErrUnavailable):
+		return RequestBodyReadErrorUploadUnavailable
 	}
 	var encErr *ContentEncodingError
 	if errors.As(err, &encErr) {

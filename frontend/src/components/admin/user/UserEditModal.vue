@@ -66,6 +66,15 @@
         />
         <p class="input-hint">{{ t('admin.users.form.rpmLimitHint') }}</p>
       </div>
+      <fieldset>
+        <legend class="input-label">{{ t('requestThrottle.title') }}</legend>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label v-for="field in uploadRateFields" :key="field" class="block">
+            <span class="input-label">{{ t('requestThrottle.' + field) }} (Mbps)</span>
+            <input v-model.number="form[field]" type="number" min="1" :max="maxUploadMbps" step="1" required class="input" :data-test="field" />
+          </label>
+        </div>
+      </fieldset>
       <UserAttributeForm v-model="form.customAttributes" :user-id="user?.id" />
     </form>
     <template #footer>
@@ -84,11 +93,12 @@
 
 <script setup lang="ts">
 import { computed, ref, reactive, watch } from 'vue'
+import { uploadRateFields, defaultUploadMbps, maxUploadMbps, isValidUploadMbps } from '@/utils/requestThrottle'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
-import type { AdminUser, UserAttributeValuesMap } from '@/types'
+import type { AdminUser, UpdateUserRequest, UserAttributeValuesMap } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
@@ -113,12 +123,19 @@ const form = reactive({
   role: 'user' as AdminUser['role'],
   concurrency: 1,
   rpm_limit: 0,
+  request_upload_mbps: defaultUploadMbps,
+  user_upload_mbps: defaultUploadMbps,
   customAttributes: {} as UserAttributeValuesMap
 })
+const loadedUploadRates = { request_upload_mbps: defaultUploadMbps, user_upload_mbps: defaultUploadMbps }
 
 watch(() => props.user, (u) => {
   if (u) {
     Object.assign(form, { email: u.email, password: '', username: u.username || '', notes: u.notes || '', role: u.role || 'user', concurrency: u.concurrency, rpm_limit: u.rpm_limit ?? 0, customAttributes: {} })
+    for (const field of uploadRateFields) {
+      loadedUploadRates[field] = u[field] ?? defaultUploadMbps
+      form[field] = loadedUploadRates[field]
+    }
     passwordCopied.value = false
   }
 }, { immediate: true })
@@ -136,7 +153,7 @@ const copyPassword = async () => {
 const stepUp = useStepUp()
 
 const handleUpdateUser = async () => {
-  if (!props.user) return
+  if (!props.user || submitting.value) return
   if (!form.email.trim()) {
     appStore.showError(t('admin.users.emailRequired'))
     return
@@ -146,10 +163,17 @@ const handleUpdateUser = async () => {
     appStore.showError(t('admin.users.concurrencyNonNegative'))
     return
   }
+  if (uploadRateFields.some(field => !isValidUploadMbps(form[field]))) {
+    appStore.showError(t('requestThrottle.invalid'))
+    return
+  }
   const userId = props.user.id
   submitting.value = true
   try {
-    const data: any = { email: form.email, username: form.username, notes: form.notes, role: form.role, concurrency: form.concurrency, rpm_limit: form.rpm_limit }
+    const data: UpdateUserRequest = { email: form.email, username: form.username, notes: form.notes, role: form.role, concurrency: form.concurrency, rpm_limit: form.rpm_limit }
+    for (const field of uploadRateFields) {
+      if (form[field] !== loadedUploadRates[field]) data[field] = form[field]
+    }
     if (form.password.trim()) data.password = form.password.trim()
     // 提升为管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     await stepUp.run(() => adminAPI.users.update(userId, data))

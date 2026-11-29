@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { formatTrafficBandwidth, formatTrafficBytes, formatTrafficBytesWithBandwidth, formatTrafficCompressionRate } from '../traffic'
+import {
+  formatTrafficBandwidth,
+  formatTrafficBytes,
+  formatTrafficBytesWithBandwidth,
+  formatTrafficCompressionRate,
+  formatUploadMbps,
+} from '../traffic'
 
 describe('formatTrafficBytes', () => {
   it.each([
@@ -26,6 +32,21 @@ describe('formatTrafficBytes', () => {
     [Number.MAX_SAFE_INTEGER, '8 PiB'],
   ])('formats %s as %s', (bytes, expected) => {
     expect(formatTrafficBytes(bytes)).toBe(expected)
+  })
+})
+
+describe('formatUploadMbps', () => {
+  it.each([
+    [0, '0 Mbps'],
+    [0.001, '< 0.01 Mbps'],
+    [1.6284, '1.63 Mbps'],
+    [1250, '1250 Mbps'],
+    [-1, '—'],
+    [null, '—'],
+    [undefined, '—'],
+    [Infinity, '—'],
+  ])('formats %s as %s', (mbps, expected) => {
+    expect(formatUploadMbps(mbps)).toBe(expected)
   })
 })
 

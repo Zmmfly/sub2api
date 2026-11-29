@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/server/routes"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -36,6 +37,7 @@ func SetupRouter(
 	compositeResolver *service.CompositeRouteResolver,
 	cfg *config.Config,
 	redisClient *redis.Client,
+	uploadMeter *uploadrate.Meter,
 ) *gin.Engine {
 	middleware2.SetIngressRejectRecorder(opsService)
 	// 缓存 iframe 页面的 origin 列表，用于动态注入 CSP frame-src
@@ -69,6 +71,8 @@ func SetupRouter(
 		return nil
 	}))
 	r.Use(middleware2.ServerTiming(cfg.Server.EnableServerTiming))
+	r.Use(middleware2.UploadRateContext(uploadMeter))
+	r.Use(middleware2.RequestUploadPolicy(settingService, redisClient, uploadMeter))
 	// Count entity bytes outside compression; finalization must include Close's trailer.
 	r.Use(middleware2.TrafficCapture())
 	// 按请求 Accept-Encoding 协商压缩响应体（gzip/deflate/br），全局生效（含嵌入前端静态资源）；

@@ -60,11 +60,23 @@
             </p>
           </div>
         </div>
+        <fieldset class="space-y-4 py-4">
+          <legend class="pt-4 font-medium">{{ t('requestThrottle.title') }}</legend>
+          <div v-for="field in uploadRateFields" :key="field" class="space-y-2">
+            <div class="flex items-center justify-between gap-4">
+              <label :for="field" class="input-label mb-0">{{ t('requestThrottle.' + field) }} (Mbps)</label>
+              <Toggle v-model="upload[field].enabled" :aria-label="t('requestThrottle.' + field)" :data-test="'enable-' + field" />
+            </div>
+            <input v-if="upload[field].enabled" :id="field" v-model.number="upload[field].value"
+              type="number" min="1" :max="maxUploadMbps" step="1" required class="input" :data-test="field" />
+          </div>
+        </fieldset>
       </div>
 
       <p v-if="hasInvalidValue" class="text-sm text-red-600 dark:text-red-400">
         {{ t('admin.users.bulkLimits.nonNegativeInteger') }}
       </p>
+      <p v-if="invalidUpload" class="text-sm text-red-600 dark:text-red-400">{{ t('requestThrottle.invalid') }}</p>
       <p v-if="selectionTooLarge" class="text-sm text-red-600 dark:text-red-400">
         {{ t('admin.users.bulkLimits.selectionLimit', { max: MAX_BATCH_USER_IDS }) }}
       </p>
@@ -90,7 +102,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { uploadRateFields, defaultUploadMbps, maxUploadMbps, isValidUploadMbps, type UploadRateField } from '@/utils/requestThrottle'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -115,6 +128,12 @@ const enableConcurrency = ref(false)
 const enableRPMLimit = ref(false)
 const concurrencyValue = ref<string | number>('')
 const rpmLimitValue = ref<string | number>('')
+const upload = reactive<Record<UploadRateField, { enabled: boolean; value: number }>>({
+  request_upload_mbps: { enabled: false, value: defaultUploadMbps },
+  user_upload_mbps: { enabled: false, value: defaultUploadMbps }
+})
+const selectedUploadFields = computed(() => uploadRateFields.filter(field => upload[field].enabled))
+const invalidUpload = computed(() => selectedUploadFields.value.some(field => !isValidUploadMbps(upload[field].value)))
 const submitting = ref(false)
 const MAX_BATCH_USER_IDS = 500
 
@@ -138,6 +157,7 @@ const hasInvalidValue = computed(() =>
 const hasUpdate = computed(() =>
   (parsedConcurrency.value !== undefined && parsedConcurrency.value !== null)
   || (parsedRPMLimit.value !== undefined && parsedRPMLimit.value !== null)
+  || selectedUploadFields.value.length > 0
 )
 const selectionTooLarge = computed(() => props.selectedIds.length > MAX_BATCH_USER_IDS)
 const canSubmit = computed(() =>
@@ -145,12 +165,17 @@ const canSubmit = computed(() =>
   && !selectionTooLarge.value
   && hasUpdate.value
   && !hasInvalidValue.value
+  && !invalidUpload.value
   && !submitting.value
 )
 
 const reset = () => {
   enableConcurrency.value = false
   enableRPMLimit.value = false
+  for (const field of uploadRateFields) {
+    upload[field].enabled = false
+    upload[field].value = defaultUploadMbps
+  }
   concurrencyValue.value = ''
   rpmLimitValue.value = ''
   submitting.value = false
@@ -184,6 +209,11 @@ const handleSubmit = async () => {
         ? t('admin.users.bulkLimits.rpmUnlimitedValue')
         : t('admin.users.bulkLimits.rpmValue', { value: parsedRPMLimit.value })
     )
+  }
+
+  for (const field of selectedUploadFields.value) {
+    request[field] = upload[field].value
+    fields.push(`${t('requestThrottle.' + field)} ${upload[field].value} Mbps`)
   }
 
   const confirmed = window.confirm(

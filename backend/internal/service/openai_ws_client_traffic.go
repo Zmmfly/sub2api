@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/traffic"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 )
@@ -233,6 +234,21 @@ func (t *OpenAIWSClientTraffic) afterRead(payloadBytes int, err error) {
 	if coderws.CloseStatus(err) == -1 {
 		t.readFailures.Add(1)
 	}
+}
+
+// Only a timed downstream read needs a payload clock. Install it before the
+// first reader starts, and reuse it across turns on the same connection.
+func (t *OpenAIWSClientTraffic) trackUploadIdle(p *uploadrate.Progress) *wsUploadIdleClock {
+	if t == nil || t.stats.wire == nil || p == nil {
+		return nil
+	}
+	read := &t.stats.wire.read
+	read.mu.Lock()
+	defer read.mu.Unlock()
+	if read.uploadIdle == nil {
+		read.uploadIdle = &wsUploadIdleClock{progress: p}
+	}
+	return read.uploadIdle
 }
 
 func (t *OpenAIWSClientTraffic) mark() openAIWSClientTrafficMark {

@@ -18,7 +18,7 @@ func handleRequestBodyReadError(c *gin.Context, _ *zap.Logger, err error) bool {
 		c.Abort()
 		return true
 	}
-	if middleware2.RejectRequestBodyMemoryOverload(c, err) {
+	if middleware2.RejectUploadRateUnavailable(c, err) || middleware2.RejectRequestBodyMemoryOverload(c, err) {
 		return true
 	}
 	return middleware2.RejectRequestBodyReadTimeout(c, err)

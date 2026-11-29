@@ -19,9 +19,11 @@ type batchLimitsAdminServiceStub struct {
 }
 
 type batchLimitsAdminServiceCall struct {
-	userIDs     []int64
-	concurrency *int
-	rpmLimit    *int
+	userIDs           []int64
+	concurrency       *int
+	rpmLimit          *int
+	requestUploadMbps *int
+	userUploadMbps    *int
 }
 
 func cloneIntPointer(value *int) *int {
@@ -32,11 +34,13 @@ func cloneIntPointer(value *int) *int {
 	return &cloned
 }
 
-func (s *batchLimitsAdminServiceStub) BatchUpdateLimits(_ context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error) {
+func (s *batchLimitsAdminServiceStub) BatchUpdateLimits(_ context.Context, userIDs []int64, limits service.UserLimitUpdates) (int, error) {
 	s.calls = append(s.calls, batchLimitsAdminServiceCall{
-		userIDs:     append([]int64(nil), userIDs...),
-		concurrency: cloneIntPointer(concurrency),
-		rpmLimit:    cloneIntPointer(rpmLimit),
+		userIDs:           append([]int64(nil), userIDs...),
+		concurrency:       cloneIntPointer(limits.Concurrency),
+		rpmLimit:          cloneIntPointer(limits.RPMLimit),
+		requestUploadMbps: cloneIntPointer(limits.RequestUploadMbps),
+		userUploadMbps:    cloneIntPointer(limits.UserUploadMbps),
 	})
 	return len(userIDs), nil
 }
@@ -68,9 +72,14 @@ func TestUserHandlerBatchUpdateLimitsAcceptsPartialAndZeroValues(t *testing.T) {
 		body                string
 		expectedConcurrency *int
 		expectedRPMLimit    *int
+		expectedRequestMbps *int
+		expectedUserMbps    *int
 	}{
 		{name: "concurrency only", body: `{"user_ids":[1,2],"concurrency":10}`, expectedConcurrency: pointerTo(10)},
 		{name: "both limits", body: `{"user_ids":[1,2],"concurrency":8,"rpm_limit":60}`, expectedConcurrency: pointerTo(8), expectedRPMLimit: pointerTo(60)},
+		{name: "per-request upload only", body: `{"user_ids":[1,2],"request_upload_mbps":6}`, expectedRequestMbps: pointerTo(6)},
+		{name: "user-wide upload only", body: `{"user_ids":[1,2],"user_upload_mbps":14}`, expectedUserMbps: pointerTo(14)},
+		{name: "all four limits", body: `{"user_ids":[1,2],"concurrency":4,"rpm_limit":60,"request_upload_mbps":6,"user_upload_mbps":14}`, expectedConcurrency: pointerTo(4), expectedRPMLimit: pointerTo(60), expectedRequestMbps: pointerTo(6), expectedUserMbps: pointerTo(14)},
 		{name: "explicit zero", body: `{"user_ids":[1,2],"concurrency":0,"rpm_limit":0}`, expectedConcurrency: pointerTo(0), expectedRPMLimit: pointerTo(0)},
 	}
 
@@ -84,6 +93,8 @@ func TestUserHandlerBatchUpdateLimitsAcceptsPartialAndZeroValues(t *testing.T) {
 			require.Equal(t, []int64{1, 2}, serviceStub.calls[0].userIDs)
 			require.Equal(t, test.expectedConcurrency, serviceStub.calls[0].concurrency)
 			require.Equal(t, test.expectedRPMLimit, serviceStub.calls[0].rpmLimit)
+			require.Equal(t, test.expectedRequestMbps, serviceStub.calls[0].requestUploadMbps)
+			require.Equal(t, test.expectedUserMbps, serviceStub.calls[0].userUploadMbps)
 
 			var response struct {
 				Data struct {
@@ -111,6 +122,10 @@ func TestUserHandlerBatchUpdateLimitsRejectsInvalidRequests(t *testing.T) {
 		{name: "no limits", body: []byte(`{"user_ids":[1]}`)},
 		{name: "invalid json", body: []byte(`{"user_ids":`)},
 		{name: "missing user ids", body: []byte(`{"rpm_limit":10}`)},
+		{name: "zero per-request upload", body: []byte(`{"user_ids":[1],"request_upload_mbps":0}`)},
+		{name: "negative user-wide upload", body: []byte(`{"user_ids":[1],"user_upload_mbps":-1}`)},
+		{name: "fractional upload", body: []byte(`{"user_ids":[1],"user_upload_mbps":0.5}`)},
+		{name: "out-of-range upload", body: []byte(`{"user_ids":[1],"request_upload_mbps":2147483648}`)},
 		{name: "more than 500 ids", body: tooManyBody},
 	}
 

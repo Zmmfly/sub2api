@@ -170,6 +170,8 @@ type UpdateSettingsRequest struct {
 	CustomEndpoints             *[]dto.CustomEndpoint `json:"custom_endpoints"`
 
 	// 默认配置
+	RequestThrottleEnabled                    bool                              `json:"request_throttle_enabled"`
+	UploadRateDisplayMode                     *service.UploadRateDisplayMode    `json:"upload_rate_display_mode"`
 	DefaultConcurrency                        int                               `json:"default_concurrency"`
 	DefaultBalance                            float64                           `json:"default_balance"`
 	AffiliateRebateRate                       *float64                          `json:"affiliate_rebate_rate"`
@@ -517,6 +519,19 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if _, skip := omitted[service.SettingKeyRequestThrottleEnabled]; skip {
+		req.RequestThrottleEnabled = previousSettings.RequestThrottleEnabled
+	}
+	uploadRateDisplayMode := previousSettings.UploadRateDisplayMode
+	if req.UploadRateDisplayMode == nil {
+		omitted[service.SettingKeyUploadRateDisplayMode] = struct{}{}
+	} else {
+		uploadRateDisplayMode = *req.UploadRateDisplayMode
+		if uploadRateDisplayMode == "" {
+			response.BadRequest(c, "upload_rate_display_mode cannot be empty")
+			return
+		}
 	}
 
 	// 两个安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
@@ -1659,6 +1674,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TablePageSizeOptions:                   req.TablePageSizeOptions,
 		CustomMenuItems:                        customMenuJSON,
 		CustomEndpoints:                        customEndpointsJSON,
+		RequestThrottleEnabled:                 req.RequestThrottleEnabled,
+		UploadRateDisplayMode:                  uploadRateDisplayMode,
 		DefaultConcurrency:                     req.DefaultConcurrency,
 		DefaultBalance:                         req.DefaultBalance,
 		AffiliateRebateRate:                    affiliateRebateRate,
@@ -2134,7 +2151,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 	if h.opsService != nil {
-		h.opsService.SetMonitoringEnabled(settings.OpsMonitoringEnabled)
+		h.opsService.SetMonitoringEnabled(settings.OpsMonitoringEnabled, settings.OpsRealtimeMonitoringEnabled)
 	}
 
 	// Update OpenAI fast policy (stored under dedicated key, only when provided).
@@ -2347,6 +2364,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TablePageSizeOptions:                                   updatedSettings.TablePageSizeOptions,
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(updatedSettings.CustomMenuItems),
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(updatedSettings.CustomEndpoints),
+		RequestThrottleEnabled:                                 updatedSettings.RequestThrottleEnabled,
+		UploadRateDisplayMode:                                  updatedSettings.UploadRateDisplayMode,
 		DefaultConcurrency:                                     updatedSettings.DefaultConcurrency,
 		DefaultBalance:                                         updatedSettings.DefaultBalance,
 		AffiliateRebateRate:                                    updatedSettings.AffiliateRebateRate,

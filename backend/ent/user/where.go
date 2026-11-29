@@ -180,6 +180,16 @@ func RpmLimit(v int) predicate.User {
 	return predicate.User(sql.FieldEQ(FieldRpmLimit, v))
 }
 
+// RequestUploadMbps applies equality check predicate on the "request_upload_mbps" field. It's identical to RequestUploadMbpsEQ.
+func RequestUploadMbps(v int) predicate.User {
+	return predicate.User(sql.FieldEQ(FieldRequestUploadMbps, v))
+}
+
+// UserUploadMbps applies equality check predicate on the "user_upload_mbps" field. It's identical to UserUploadMbpsEQ.
+func UserUploadMbps(v int) predicate.User {
+	return predicate.User(sql.FieldEQ(FieldUserUploadMbps, v))
+}
+
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.
 func CreatedAtEQ(v time.Time) predicate.User {
 	return predicate.User(sql.FieldEQ(FieldCreatedAt, v))
@@ -1398,6 +1408,86 @@ func RpmLimitLT(v int) predicate.User {
 // RpmLimitLTE applies the LTE predicate on the "rpm_limit" field.
 func RpmLimitLTE(v int) predicate.User {
 	return predicate.User(sql.FieldLTE(FieldRpmLimit, v))
+}
+
+// RequestUploadMbpsEQ applies the EQ predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsEQ(v int) predicate.User {
+	return predicate.User(sql.FieldEQ(FieldRequestUploadMbps, v))
+}
+
+// RequestUploadMbpsNEQ applies the NEQ predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsNEQ(v int) predicate.User {
+	return predicate.User(sql.FieldNEQ(FieldRequestUploadMbps, v))
+}
+
+// RequestUploadMbpsIn applies the In predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsIn(vs ...int) predicate.User {
+	return predicate.User(sql.FieldIn(FieldRequestUploadMbps, vs...))
+}
+
+// RequestUploadMbpsNotIn applies the NotIn predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsNotIn(vs ...int) predicate.User {
+	return predicate.User(sql.FieldNotIn(FieldRequestUploadMbps, vs...))
+}
+
+// RequestUploadMbpsGT applies the GT predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsGT(v int) predicate.User {
+	return predicate.User(sql.FieldGT(FieldRequestUploadMbps, v))
+}
+
+// RequestUploadMbpsGTE applies the GTE predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsGTE(v int) predicate.User {
+	return predicate.User(sql.FieldGTE(FieldRequestUploadMbps, v))
+}
+
+// RequestUploadMbpsLT applies the LT predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsLT(v int) predicate.User {
+	return predicate.User(sql.FieldLT(FieldRequestUploadMbps, v))
+}
+
+// RequestUploadMbpsLTE applies the LTE predicate on the "request_upload_mbps" field.
+func RequestUploadMbpsLTE(v int) predicate.User {
+	return predicate.User(sql.FieldLTE(FieldRequestUploadMbps, v))
+}
+
+// UserUploadMbpsEQ applies the EQ predicate on the "user_upload_mbps" field.
+func UserUploadMbpsEQ(v int) predicate.User {
+	return predicate.User(sql.FieldEQ(FieldUserUploadMbps, v))
+}
+
+// UserUploadMbpsNEQ applies the NEQ predicate on the "user_upload_mbps" field.
+func UserUploadMbpsNEQ(v int) predicate.User {
+	return predicate.User(sql.FieldNEQ(FieldUserUploadMbps, v))
+}
+
+// UserUploadMbpsIn applies the In predicate on the "user_upload_mbps" field.
+func UserUploadMbpsIn(vs ...int) predicate.User {
+	return predicate.User(sql.FieldIn(FieldUserUploadMbps, vs...))
+}
+
+// UserUploadMbpsNotIn applies the NotIn predicate on the "user_upload_mbps" field.
+func UserUploadMbpsNotIn(vs ...int) predicate.User {
+	return predicate.User(sql.FieldNotIn(FieldUserUploadMbps, vs...))
+}
+
+// UserUploadMbpsGT applies the GT predicate on the "user_upload_mbps" field.
+func UserUploadMbpsGT(v int) predicate.User {
+	return predicate.User(sql.FieldGT(FieldUserUploadMbps, v))
+}
+
+// UserUploadMbpsGTE applies the GTE predicate on the "user_upload_mbps" field.
+func UserUploadMbpsGTE(v int) predicate.User {
+	return predicate.User(sql.FieldGTE(FieldUserUploadMbps, v))
+}
+
+// UserUploadMbpsLT applies the LT predicate on the "user_upload_mbps" field.
+func UserUploadMbpsLT(v int) predicate.User {
+	return predicate.User(sql.FieldLT(FieldUserUploadMbps, v))
+}
+
+// UserUploadMbpsLTE applies the LTE predicate on the "user_upload_mbps" field.
+func UserUploadMbpsLTE(v int) predicate.User {
+	return predicate.User(sql.FieldLTE(FieldUserUploadMbps, v))
 }
 
 // HasAPIKeys applies the HasEdge predicate on the "api_keys" edge.

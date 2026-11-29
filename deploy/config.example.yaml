@@ -267,9 +267,11 @@ gateway:
   # 实例级请求体分配预算；超出返回 503 + Retry-After，0 禁用。
   # 不配置时自动取内存上限（物理内存/cgroup 限额/GOMEMLIMIT 的最小值）的 1/4，最低 1GiB；显式配置后不再自适应。
   # request_body_memory_budget_bytes: 1073741824
-  # Individual socket read/write idle deadlines, not the entire SSE lifetime; 0 disables.
-  # 上传单次读取、下游单次写入/flush 超时（秒），不会限制正常长流的总时长；0 禁用。
+  # Per-read HTTP upload idle timeout. Waiting for upload allowance uses a separate clock.
+  # HTTP 上传按单次读取计时。等待限速额度的时间单独计算。
   request_body_read_timeout_seconds: 120
+  # Downstream idle timeout per write or flush. Zero disables the corresponding timeout.
+  # 下游按单次写入或 flush 计时。两个参数均可设为 0 关闭对应超时。
   downstream_write_timeout_seconds: 120
   # Pure-text endpoint body limit (embeddings and alpha/search), default 32 MiB.
   # 纯文本端点请求体上限（embeddings、alpha/search），默认 32 MiB。

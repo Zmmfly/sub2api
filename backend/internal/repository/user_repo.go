@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -152,6 +153,8 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		SetSignupSource(userSignupSourceOrDefault(userIn.SignupSource)).
 		SetNillableLastLoginAt(userIn.LastLoginAt).
 		SetNillableLastActiveAt(userIn.LastActiveAt).
+		SetRequestUploadMbps(service.EffectiveUploadMbps(userIn.RequestUploadMbps)).
+		SetUserUploadMbps(service.EffectiveUploadMbps(userIn.UserUploadMbps)).
 		SetRpmLimit(userIn.RPMLimit).
 		SetRestrictPublicGroups(userIn.RestrictPublicGroups).
 		Save(txCtx)
@@ -191,6 +194,20 @@ func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, 
 		out.AllowedGroups = v
 	}
 	return out, nil
+}
+
+// GetUserForPanelAuth loads current identity and upload limits in one query.
+// Both email and password hash are required for the JWT revocation fingerprint.
+func (r *userRepository) GetUserForPanelAuth(ctx context.Context, id int64) (*service.User, error) {
+	u, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Select(
+		dbuser.FieldID, dbuser.FieldEmail, dbuser.FieldPasswordHash, dbuser.FieldRole,
+		dbuser.FieldStatus, dbuser.FieldConcurrency, dbuser.FieldLastActiveAt,
+		dbuser.FieldRequestUploadMbps, dbuser.FieldUserUploadMbps,
+	).Only(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	return userEntityToService(u), nil
 }
 
 func (r *userRepository) GetByIDIncludeDeleted(ctx context.Context, id int64) (*service.User, error) {
@@ -310,6 +327,12 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	}
 	if fields.Concurrency {
 		updateOp = updateOp.SetConcurrency(userIn.Concurrency)
+	}
+	if fields.RequestUploadMbps {
+		updateOp = updateOp.SetRequestUploadMbps(userIn.RequestUploadMbps)
+	}
+	if fields.UserUploadMbps {
+		updateOp = updateOp.SetUserUploadMbps(userIn.UserUploadMbps)
 	}
 	if fields.RPMLimit {
 		updateOp = updateOp.SetRpmLimit(userIn.RPMLimit)
@@ -1061,6 +1084,28 @@ func (r *userRepository) UpdateConcurrency(ctx context.Context, id int64, amount
 	return nil
 }
 
+// AddRedeemUploadMbps participates in the transaction that marks the code used.
+// The range predicate makes the increment safe against concurrent redemptions.
+func (r *userRepository) AddRedeemUploadMbps(ctx context.Context, id int64, codeType string, delta int) error {
+	if delta < 1 || delta > math.MaxInt32 {
+		return service.ErrInvalidUploadMbps
+	}
+	update := clientFromContext(ctx, r.client).User.Update().Where(dbuser.IDEQ(id), dbuser.DeletedAtIsNil())
+	switch codeType {
+	case service.RedeemTypeRequestUpload:
+		update.Where(dbuser.RequestUploadMbpsLTE(math.MaxInt32 - delta)).AddRequestUploadMbps(delta)
+	case service.RedeemTypeUserUpload:
+		update.Where(dbuser.UserUploadMbpsLTE(math.MaxInt32 - delta)).AddUserUploadMbps(delta)
+	default:
+		return service.ErrInvalidUploadMbps
+	}
+	affected, err := update.Save(ctx)
+	if err == nil && affected == 0 {
+		return service.ErrUploadRateOverflow
+	}
+	return err
+}
+
 func (r *userRepository) ApplyRedeemConcurrencyAdjustment(ctx context.Context, id int64, delta int) error {
 	const updateSQL = `
 		UPDATE users
@@ -1113,22 +1158,26 @@ func (r *userRepository) BatchAddConcurrency(ctx context.Context, userIDs []int6
 	return int(affected), nil
 }
 
-func (r *userRepository) BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error) {
-	if len(userIDs) == 0 || (concurrency == nil && rpmLimit == nil) {
+func (r *userRepository) BatchUpdateLimits(ctx context.Context, userIDs []int64, limits service.UserLimitUpdates) (int, error) {
+	if len(userIDs) == 0 || limits == (service.UserLimitUpdates{}) {
 		return 0, nil
 	}
 
-	setClauses := make([]string, 0, 3)
-	args := make([]any, 0, 3)
-	if concurrency != nil {
-		value := max(*concurrency, 0)
-		args = append(args, value)
-		setClauses = append(setClauses, fmt.Sprintf("concurrency = $%d", len(args)))
-	}
-	if rpmLimit != nil {
-		value := max(*rpmLimit, 0)
-		args = append(args, value)
-		setClauses = append(setClauses, fmt.Sprintf("rpm_limit = $%d", len(args)))
+	setClauses := make([]string, 0, 5)
+	args := make([]any, 0, 5)
+	for _, field := range []struct {
+		column string
+		value  *int
+	}{
+		{"concurrency", limits.Concurrency},
+		{"rpm_limit", limits.RPMLimit},
+		{"request_upload_mbps", limits.RequestUploadMbps},
+		{"user_upload_mbps", limits.UserUploadMbps},
+	} {
+		if field.value != nil {
+			args = append(args, max(*field.value, 0))
+			setClauses = append(setClauses, fmt.Sprintf("%s = $%d", field.column, len(args)))
+		}
 	}
 	setClauses = append(setClauses, "updated_at = NOW()")
 	args = append(args, pq.Array(userIDs))
@@ -1544,6 +1593,8 @@ func applyUserEntityToService(dst *service.User, src *dbent.User) {
 		return
 	}
 	dst.ID = src.ID
+	dst.RequestUploadMbps = src.RequestUploadMbps
+	dst.UserUploadMbps = src.UserUploadMbps
 	dst.SignupSource = src.SignupSource
 	dst.LastLoginAt = src.LastLoginAt
 	dst.LastActiveAt = src.LastActiveAt

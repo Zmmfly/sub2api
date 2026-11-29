@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 28 // v28: group force_openai_ultrafast (OpenAI gateway reads it from ctx)
+const apiKeyAuthSnapshotVersion = 31 // Includes upload rates alongside the fork's existing group fields.
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -366,6 +366,8 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			BalanceNotifyExtraEmails:   apiKey.User.BalanceNotifyExtraEmails,
 			TotalRecharged:             apiKey.User.TotalRecharged,
 			RPMLimit:                   apiKey.User.RPMLimit,
+			RequestUploadMbps:          apiKey.User.RequestUploadMbps,
+			UserUploadMbps:             apiKey.User.UserUploadMbps,
 		},
 	}
 
@@ -479,6 +481,8 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			BalanceNotifyExtraEmails:    snapshot.User.BalanceNotifyExtraEmails,
 			TotalRecharged:              snapshot.User.TotalRecharged,
 			RPMLimit:                    snapshot.User.RPMLimit,
+			RequestUploadMbps:           snapshot.User.RequestUploadMbps,
+			UserUploadMbps:              snapshot.User.UserUploadMbps,
 			UserGroupRPMOverride:        snapshot.User.UserGroupRPMOverride,
 			UserGroupRPMOverrideGroupID: snapshot.User.UserGroupRPMOverrideGroupID,
 		},

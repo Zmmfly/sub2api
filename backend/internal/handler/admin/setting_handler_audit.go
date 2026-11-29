@@ -344,6 +344,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.HideCcsImportButton != after.HideCcsImportButton {
 		changed = append(changed, "hide_ccs_import_button")
 	}
+	if before.RequestThrottleEnabled != after.RequestThrottleEnabled {
+		changed = append(changed, service.SettingKeyRequestThrottleEnabled)
+	}
+	if before.UploadRateDisplayMode != after.UploadRateDisplayMode {
+		changed = append(changed, service.SettingKeyUploadRateDisplayMode)
+	}
 	if before.DefaultConcurrency != after.DefaultConcurrency {
 		changed = append(changed, "default_concurrency")
 	}

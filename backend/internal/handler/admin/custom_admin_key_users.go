@@ -28,6 +28,8 @@ func adminUserResponse(c *gin.Context, user *service.User) any {
 		out["status"] = user.Status
 		out["concurrency"] = user.Concurrency
 		out["rpm_limit"] = user.RPMLimit
+		out["request_upload_mbps"] = service.EffectiveUploadMbps(user.RequestUploadMbps)
+		out["user_upload_mbps"] = service.EffectiveUploadMbps(user.UserUploadMbps)
 		out["last_active_at"] = user.LastActiveAt
 		out["created_at"] = user.CreatedAt
 		out["updated_at"] = user.UpdatedAt

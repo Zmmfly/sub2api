@@ -2,12 +2,15 @@
 package response
 
 import (
+	"errors"
 	"log"
 	"math"
 	"net/http"
 	"strconv"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/gin-gonic/gin"
 )
@@ -59,23 +62,67 @@ func Accepted(c *gin.Context, data any) {
 
 // Error 返回错误响应
 func Error(c *gin.Context, statusCode int, message string) {
-	c.JSON(statusCode, Response{
-		Code:     statusCode,
-		Message:  message,
-		Reason:   "",
-		Metadata: nil,
-	})
+	ErrorWithDetails(c, statusCode, message, "", nil)
 }
 
 // ErrorWithDetails returns an error response compatible with the existing envelope while
 // optionally providing structured error fields (reason/metadata).
 func ErrorWithDetails(c *gin.Context, statusCode int, message, reason string, metadata map[string]string) {
+	if statusCode == http.StatusBadRequest && RejectRequestBodyReadFailure(c) {
+		return
+	}
 	c.JSON(statusCode, Response{
 		Code:     statusCode,
 		Message:  message,
 		Reason:   reason,
 		Metadata: metadata,
 	})
+}
+
+const requestBodyReadErrorKey = "request_body_read_error"
+
+// RecordRequestBodyReadError retains the actual I/O cause for handlers that
+// convert JSON binding errors into validation messages.
+func RecordRequestBodyReadError(c *gin.Context, err error) {
+	c.Set(requestBodyReadErrorKey, err)
+}
+
+// RejectRequestBodyReadFailure writes a panel response for infrastructure,
+// timeout or size failures and reports whether it handled the error.
+func RejectRequestBodyReadFailure(c *gin.Context) bool {
+	value, _ := c.Get(requestBodyReadErrorKey)
+	err, ok := value.(error)
+	if !ok || err == nil {
+		return false
+	}
+	var status int
+	var message string
+	var maxErr *http.MaxBytesError
+	switch {
+	case c.Request != nil && c.Request.Context().Err() != nil && !httputil.IsRequestBodyReadDeadline(err):
+		status = 499
+	case errors.Is(err, uploadrate.ErrUnavailable):
+		status, message = http.StatusServiceUnavailable, "Upload rate coordinator temporarily unavailable"
+	case httputil.IsRequestBodyReadTimeout(err):
+		status, message = http.StatusRequestTimeout, "Request body upload timed out"
+	case errors.As(err, &maxErr):
+		status, message = http.StatusRequestEntityTooLarge, httputil.BodyTooLargeMessage(maxErr.Limit)
+	default:
+		return false
+	}
+	c.Abort()
+	if c.Writer.Written() {
+		return true
+	}
+	if status == http.StatusServiceUnavailable {
+		c.Header("Retry-After", "1")
+	}
+	if status == 499 {
+		c.Status(status)
+	} else {
+		c.JSON(status, Response{Code: status, Message: message})
+	}
+	return true
 }
 
 // ErrorFrom converts an ApplicationError (or any error) into the envelope-compatible error response.

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import UserEditModal from '../UserEditModal.vue'
+import { uploadRateFields, type UploadRateField } from '@/utils/requestThrottle'
 
 const { update, updateUserAttributeValues, showSuccess, showError } = vi.hoisted(() => ({
   update: vi.fn(),
@@ -34,10 +35,10 @@ vi.mock('vue-i18n', async (importOriginal) => ({
   })
 }))
 
-const mountModal = (concurrency: number) => mount(UserEditModal, {
+const mountModal = (concurrency: number, rates: Partial<Record<UploadRateField, number>> = {}) => mount(UserEditModal, {
   props: {
     show: true,
-    user: { id: 7, email: 'user@example.test', username: 'user', notes: '', role: 'user', concurrency, rpm_limit: 0 } as never
+    user: { id: 7, email: 'user@example.test', username: 'user', notes: '', role: 'user', concurrency, rpm_limit: 0, ...rates } as never
   },
   global: {
     stubs: {
@@ -54,6 +55,31 @@ const mountModal = (concurrency: number) => mount(UserEditModal, {
 })
 
 describe('UserEditModal concurrency', () => {
+  it.each(uploadRateFields)('saves only the edited upload limit %s', async (field) => {
+    const rates = { request_upload_mbps: 5, user_upload_mbps: 25 }
+    const wrapper = mountModal(3, rates)
+    for (const key of uploadRateFields) {
+      expect(wrapper.get<HTMLInputElement>(`[data-test="${key}"]`).element.value).toBe(String(rates[key]))
+    }
+    await wrapper.get(`[data-test="${field}"]`).setValue('18')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const payload = update.mock.calls[0][1]
+    expect(payload[field]).toBe(18)
+    expect(payload).not.toHaveProperty(uploadRateFields.find(key => key !== field)!)
+  })
+
+  it('omits unchanged upload limits when another field is edited after redemption', async () => {
+    const wrapper = mountModal(2)
+    expect(wrapper.get<HTMLInputElement>('[data-test="user_upload_mbps"]').element.value).toBe('2')
+    Object.assign(wrapper.props().user!, { user_upload_mbps: 8 })
+    await wrapper.get('textarea').setValue('Review completed')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(update.mock.calls[0][1]).toHaveProperty('notes', 'Review completed')
+    for (const key of uploadRateFields) expect(update.mock.calls[0][1]).not.toHaveProperty(key)
+  })
+
   beforeEach(() => {
     update.mockReset()
     updateUserAttributeValues.mockReset()

@@ -10,6 +10,9 @@ import (
 // same classification, client message and protocol-shaped response as gateway
 // handlers; the shared reader logs payload-free diagnostics once.
 func AbortWithRequestBodyReadFailure(c *gin.Context, _ string, err error) {
+	if RejectUploadRateUnavailable(c, err) {
+		return
+	}
 	failure := httputil.DescribeRequestBodyReadFailure(c.Request, err)
 	writeGatewayInvalidRequest(c, failure.Status, failure.ClientMessage())
 	c.Abort()

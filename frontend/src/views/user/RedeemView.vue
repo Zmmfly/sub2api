@@ -16,6 +16,11 @@
           <p class="mt-2 text-sm text-primary-100">
             {{ t('redeem.concurrency') }}: {{ user?.concurrency || 0 }} {{ t('redeem.requests') }}
           </p>
+          <div v-if="user && requestThrottleEnabled" class="mt-2 text-sm text-primary-100">
+            <p v-for="field in uploadRateFields" :key="field">
+              {{ t('requestThrottle.' + field) }} · {{ user[field] ?? defaultUploadMbps }} Mbps
+            </p>
+          </div>
         </div>
       </div>
 
@@ -104,6 +109,9 @@
                     <p v-else-if="redeemResult.type === 'concurrency'" class="font-medium">
                       {{ t('redeem.added') }}: {{ redeemResult.value }}
                       {{ t('redeem.concurrentRequests') }}
+                    </p>
+                    <p v-else-if="isUploadRate(redeemResult.type)" class="font-medium">
+                      {{ t('requestThrottle.' + redeemResult.type) }} +{{ redeemResult.value }} Mbps
                     </p>
                     <p v-else-if="redeemResult.type === 'subscription'" class="font-medium">
                       {{ t('redeem.subscriptionAssigned') }}
@@ -367,6 +375,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import { isUploadRate, uploadRateFields, defaultUploadMbps } from '@/utils/requestThrottle'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
@@ -405,6 +414,7 @@ const historyTotal = ref(0)
 let historyRequest = 0
 let loadedHistoryPageSize = 20
 const contactInfo = ref('')
+const requestThrottleEnabled = ref(false)
 
 // Helper functions for history display
 const isBalanceType = (type: string) => {
@@ -420,6 +430,7 @@ const isAdminAdjustment = (type: string) => {
 }
 
 const getHistoryItemTitle = (item: RedeemHistoryItem) => {
+  if (isUploadRate(item.type)) return t('requestThrottle.' + item.type)
   if (item.type === 'balance') {
     return t('redeem.balanceAddedRedeem')
   } else if (item.type === 'admin_balance') {
@@ -435,6 +446,7 @@ const getHistoryItemTitle = (item: RedeemHistoryItem) => {
 }
 
 const formatHistoryValue = (item: RedeemHistoryItem) => {
+  if (isUploadRate(item.type)) return `+${item.value} Mbps`
   if (isBalanceType(item.type)) {
     const sign = item.value >= 0 ? '+' : ''
     return `${sign}$${item.value.toFixed(2)}`
@@ -486,7 +498,7 @@ const handleRedeem = async () => {
 
     redeemResult.value = result
 
-    // Refresh user data to get updated balance/concurrency
+    // Refresh the profile to load the new balance or limits.
     try {
       await authStore.refreshUser()
     } catch (error) {
@@ -526,6 +538,7 @@ onMounted(async () => {
   try {
     const settings = await authAPI.getPublicSettings()
     contactInfo.value = settings.contact_info || ''
+    requestThrottleEnabled.value = settings.request_throttle_enabled === true
   } catch (error) {
     console.error('Failed to load contact info:', error)
   }

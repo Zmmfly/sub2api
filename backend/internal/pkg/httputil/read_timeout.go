@@ -2,6 +2,7 @@ package httputil
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -10,18 +11,16 @@ import (
 	"time"
 )
 
-// WithBodyReadTimeout bounds each socket read while receiving a body. It does
-// not set a whole-request deadline or limit the duration of an SSE response.
+// WithBodyReadTimeout bounds each socket read while receiving a body when a
+// timeout is configured. It also guards HTTP/1's implicit body drain.
 func WithBodyReadTimeout(next http.Handler, timeout time.Duration) http.Handler {
-	if timeout <= 0 {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil && r.Body != http.NoBody {
+		if r.Body != nil && r.Body != http.NoBody && (timeout > 0 || r.ProtoMajor == 1) {
 			body := &bodyReadTimeout{ReadCloser: r.Body, controller: http.NewResponseController(w), timeout: timeout}
 			r.Body = body
 			if r.ProtoMajor == 1 {
 				writer := &bodyDrainTimeoutWriter{ResponseWriter: w, body: body}
+				r = r.WithContext(context.WithValue(r.Context(), bodyDrainContextKey{}, writer))
 				defer func() {
 					if !writer.hijacked.Load() {
 						// net/http closes its original body after ServeHTTP returns,
@@ -43,15 +42,20 @@ type bodyReadTimeout struct {
 	timeout    time.Duration
 	finished   atomic.Bool
 	failed     atomic.Bool
+	throttled  atomic.Bool
 }
 
 func (r *bodyReadTimeout) Read(p []byte) (int, error) {
-	err := r.controller.SetReadDeadline(time.Now().Add(r.timeout))
-	if err != nil && !errors.Is(err, http.ErrNotSupported) {
-		return 0, err
+	armed := false
+	if r.timeout > 0 {
+		err := r.controller.SetReadDeadline(time.Now().Add(r.timeout))
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return 0, err
+		}
+		armed = err == nil
 	}
 	n, readErr := r.ReadCloser.Read(p)
-	if err == nil && IsRequestBodyReadTimeout(readErr) {
+	if armed && IsRequestBodyReadTimeout(readErr) {
 		// Preserve evidence that an actual socket read hit the deadline we set.
 		// HTTP/1 cancels its request context before returning this read error;
 		// context.Canceled by itself cannot distinguish that from a disconnect.
@@ -62,7 +66,7 @@ func (r *bodyReadTimeout) Read(p []byte) (int, error) {
 	} else if readErr != nil {
 		r.failed.Store(true)
 	}
-	if readErr == nil || errors.Is(readErr, io.EOF) {
+	if armed && (readErr == nil || errors.Is(readErr, io.EOF)) {
 		_ = r.controller.SetReadDeadline(time.Time{})
 	}
 	// Keep a failed read's deadline: net/http may drain an unread HTTP/1 body
@@ -83,7 +87,16 @@ func (r *bodyReadTimeout) Close() error {
 }
 
 func (r *bodyReadTimeout) startDrain() bool {
-	if r.finished.Load() || r.failed.Load() {
+	if r.finished.Load() {
+		return false
+	}
+	if r.throttled.Load() {
+		// Any remaining socket bytes must go through the paced application
+		// reader. net/http can discard its own already buffered bytes on Close.
+		_ = r.controller.SetReadDeadline(time.Now())
+		return false // keep the deadline through the original body's Close
+	}
+	if r.failed.Load() || r.timeout <= 0 {
 		return false
 	}
 	return r.controller.SetReadDeadline(time.Now().Add(r.timeout)) == nil
@@ -159,4 +172,16 @@ func (w *bodyDrainTimeoutWriter) CloseNotify() <-chan bool {
 		return notifier.CloseNotify()
 	}
 	return make(chan bool)
+}
+
+type bodyDrainContextKey struct{}
+
+// LimitThrottledBodyDrain prevents HTTP/1 from reading around the authenticated
+// upload limiter when the handler returns a response with an unfinished body.
+func LimitThrottledBodyDrain(ctx context.Context) {
+	if writer, ok := ctx.Value(bodyDrainContextKey{}).(*bodyDrainTimeoutWriter); ok {
+		// Allow the handler to flush before reading the rest of the upload.
+		_ = writer.EnableFullDuplex()
+		writer.body.throttled.Store(true)
+	}
 }

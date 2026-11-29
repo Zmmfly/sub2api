@@ -1,10 +1,6 @@
 package service
 
-import (
-	"context"
-	"errors"
-	"strings"
-)
+import "context"
 
 // IsRealtimeMonitoringEnabled returns true when realtime ops features are enabled.
 //
@@ -14,23 +10,6 @@ func (s *OpsService) IsRealtimeMonitoringEnabled(ctx context.Context) bool {
 	if !s.IsMonitoringEnabled(ctx) {
 		return false
 	}
-	if s.settingRepo == nil {
-		return true
-	}
-
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpsRealtimeMonitoringEnabled)
-	if err != nil {
-		// Default enabled when key is missing; fail-open on transient errors.
-		if errors.Is(err, ErrSettingNotFound) {
-			return true
-		}
-		return true
-	}
-
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "false", "0", "off", "disabled":
-		return false
-	default:
-		return true
-	}
+	snapshot := s.runtimeSettings.Load()
+	return snapshot == nil || snapshot.realtimeEnabled
 }

@@ -88,6 +88,8 @@ export interface User {
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
   concurrency: number // Allowed concurrent requests
+  request_upload_mbps?: number
+  user_upload_mbps?: number
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
   allowed_groups: number[] | null // Allowed group IDs (null = all non-exclusive groups)
@@ -208,6 +210,8 @@ export interface LoginAgreementDocument {
   content_md: string
 }
 
+export type UploadRateDisplayMode = 'when_throttled' | 'hidden' | 'always'
+
 export interface PublicSettings {
   registration_enabled: boolean
   email_verify_enabled: boolean
@@ -257,6 +261,8 @@ export interface PublicSettings {
   oidc_oauth_provider_name: string
   github_oauth_enabled: boolean
   google_oauth_enabled: boolean
+  request_throttle_enabled?: boolean
+  upload_rate_display_mode?: UploadRateDisplayMode
   backend_mode_enabled: boolean
   version: string
   // 服务器全局时区（IANA 名称与当前 UTC 偏移），高峰时段等服务端本地时间窗口的展示标注用；
@@ -1832,7 +1838,7 @@ export interface CodexSessionImportResult {
 
 // ==================== Usage & Redeem Types ====================
 
-export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
+export type RedeemCodeType = 'balance' | 'concurrency' | 'request_upload_mbps' | 'user_upload_mbps' | 'subscription' | 'invitation'
 export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
@@ -2209,6 +2215,8 @@ export interface UpdateUserRequest {
   role?: 'admin' | 'user'
   balance?: number
   concurrency?: number
+  request_upload_mbps?: number
+  user_upload_mbps?: number
   rpm_limit?: number
   status?: 'active' | 'disabled'
   allowed_groups?: number[] | null
@@ -2308,6 +2316,8 @@ export interface UserErrorRequest {
 export interface UserErrorRequestDetail extends UserErrorRequest {
   error_body: string
   upstream_status_code?: number
+  upload_bytes_read?: number | null
+  upload_content_length?: number | null
 }
 
 export interface UserErrorListParams {

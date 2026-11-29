@@ -368,6 +368,34 @@ func (_c *UserCreate) SetNillableRpmLimit(v *int) *UserCreate {
 	return _c
 }
 
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (_c *UserCreate) SetRequestUploadMbps(v int) *UserCreate {
+	_c.mutation.SetRequestUploadMbps(v)
+	return _c
+}
+
+// SetNillableRequestUploadMbps sets the "request_upload_mbps" field if the given value is not nil.
+func (_c *UserCreate) SetNillableRequestUploadMbps(v *int) *UserCreate {
+	if v != nil {
+		_c.SetRequestUploadMbps(*v)
+	}
+	return _c
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (_c *UserCreate) SetUserUploadMbps(v int) *UserCreate {
+	_c.mutation.SetUserUploadMbps(v)
+	return _c
+}
+
+// SetNillableUserUploadMbps sets the "user_upload_mbps" field if the given value is not nil.
+func (_c *UserCreate) SetNillableUserUploadMbps(v *int) *UserCreate {
+	if v != nil {
+		_c.SetUserUploadMbps(*v)
+	}
+	return _c
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_c *UserCreate) AddAPIKeyIDs(ids ...int64) *UserCreate {
 	_c.mutation.AddAPIKeyIDs(ids...)
@@ -674,6 +702,14 @@ func (_c *UserCreate) defaults() error {
 		v := user.DefaultRpmLimit
 		_c.mutation.SetRpmLimit(v)
 	}
+	if _, ok := _c.mutation.RequestUploadMbps(); !ok {
+		v := user.DefaultRequestUploadMbps
+		_c.mutation.SetRequestUploadMbps(v)
+	}
+	if _, ok := _c.mutation.UserUploadMbps(); !ok {
+		v := user.DefaultUserUploadMbps
+		_c.mutation.SetUserUploadMbps(v)
+	}
 	return nil
 }
 
@@ -765,6 +801,22 @@ func (_c *UserCreate) check() error {
 	}
 	if _, ok := _c.mutation.RpmLimit(); !ok {
 		return &ValidationError{Name: "rpm_limit", err: errors.New(`ent: missing required field "User.rpm_limit"`)}
+	}
+	if _, ok := _c.mutation.RequestUploadMbps(); !ok {
+		return &ValidationError{Name: "request_upload_mbps", err: errors.New(`ent: missing required field "User.request_upload_mbps"`)}
+	}
+	if v, ok := _c.mutation.RequestUploadMbps(); ok {
+		if err := user.RequestUploadMbpsValidator(v); err != nil {
+			return &ValidationError{Name: "request_upload_mbps", err: fmt.Errorf(`ent: validator failed for field "User.request_upload_mbps": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.UserUploadMbps(); !ok {
+		return &ValidationError{Name: "user_upload_mbps", err: errors.New(`ent: missing required field "User.user_upload_mbps"`)}
+	}
+	if v, ok := _c.mutation.UserUploadMbps(); ok {
+		if err := user.UserUploadMbpsValidator(v); err != nil {
+			return &ValidationError{Name: "user_upload_mbps", err: fmt.Errorf(`ent: validator failed for field "User.user_upload_mbps": %w`, err)}
+		}
 	}
 	return nil
 }
@@ -892,6 +944,14 @@ func (_c *UserCreate) createSpec() (*User, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.RpmLimit(); ok {
 		_spec.SetField(user.FieldRpmLimit, field.TypeInt, value)
 		_node.RpmLimit = value
+	}
+	if value, ok := _c.mutation.RequestUploadMbps(); ok {
+		_spec.SetField(user.FieldRequestUploadMbps, field.TypeInt, value)
+		_node.RequestUploadMbps = value
+	}
+	if value, ok := _c.mutation.UserUploadMbps(); ok {
+		_spec.SetField(user.FieldUserUploadMbps, field.TypeInt, value)
+		_node.UserUploadMbps = value
 	}
 	if nodes := _c.mutation.APIKeysIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -1517,6 +1577,42 @@ func (u *UserUpsert) AddRpmLimit(v int) *UserUpsert {
 	return u
 }
 
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (u *UserUpsert) SetRequestUploadMbps(v int) *UserUpsert {
+	u.Set(user.FieldRequestUploadMbps, v)
+	return u
+}
+
+// UpdateRequestUploadMbps sets the "request_upload_mbps" field to the value that was provided on create.
+func (u *UserUpsert) UpdateRequestUploadMbps() *UserUpsert {
+	u.SetExcluded(user.FieldRequestUploadMbps)
+	return u
+}
+
+// AddRequestUploadMbps adds v to the "request_upload_mbps" field.
+func (u *UserUpsert) AddRequestUploadMbps(v int) *UserUpsert {
+	u.Add(user.FieldRequestUploadMbps, v)
+	return u
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (u *UserUpsert) SetUserUploadMbps(v int) *UserUpsert {
+	u.Set(user.FieldUserUploadMbps, v)
+	return u
+}
+
+// UpdateUserUploadMbps sets the "user_upload_mbps" field to the value that was provided on create.
+func (u *UserUpsert) UpdateUserUploadMbps() *UserUpsert {
+	u.SetExcluded(user.FieldUserUploadMbps)
+	return u
+}
+
+// AddUserUploadMbps adds v to the "user_upload_mbps" field.
+func (u *UserUpsert) AddUserUploadMbps(v int) *UserUpsert {
+	u.Add(user.FieldUserUploadMbps, v)
+	return u
+}
+
 // UpdateNewValues updates the mutable fields using the new values that were set on create.
 // Using this option is equivalent to using:
 //
@@ -1979,6 +2075,48 @@ func (u *UserUpsertOne) AddRpmLimit(v int) *UserUpsertOne {
 func (u *UserUpsertOne) UpdateRpmLimit() *UserUpsertOne {
 	return u.Update(func(s *UserUpsert) {
 		s.UpdateRpmLimit()
+	})
+}
+
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (u *UserUpsertOne) SetRequestUploadMbps(v int) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.SetRequestUploadMbps(v)
+	})
+}
+
+// AddRequestUploadMbps adds v to the "request_upload_mbps" field.
+func (u *UserUpsertOne) AddRequestUploadMbps(v int) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.AddRequestUploadMbps(v)
+	})
+}
+
+// UpdateRequestUploadMbps sets the "request_upload_mbps" field to the value that was provided on create.
+func (u *UserUpsertOne) UpdateRequestUploadMbps() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateRequestUploadMbps()
+	})
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (u *UserUpsertOne) SetUserUploadMbps(v int) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.SetUserUploadMbps(v)
+	})
+}
+
+// AddUserUploadMbps adds v to the "user_upload_mbps" field.
+func (u *UserUpsertOne) AddUserUploadMbps(v int) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.AddUserUploadMbps(v)
+	})
+}
+
+// UpdateUserUploadMbps sets the "user_upload_mbps" field to the value that was provided on create.
+func (u *UserUpsertOne) UpdateUserUploadMbps() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateUserUploadMbps()
 	})
 }
 
@@ -2610,6 +2748,48 @@ func (u *UserUpsertBulk) AddRpmLimit(v int) *UserUpsertBulk {
 func (u *UserUpsertBulk) UpdateRpmLimit() *UserUpsertBulk {
 	return u.Update(func(s *UserUpsert) {
 		s.UpdateRpmLimit()
+	})
+}
+
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (u *UserUpsertBulk) SetRequestUploadMbps(v int) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.SetRequestUploadMbps(v)
+	})
+}
+
+// AddRequestUploadMbps adds v to the "request_upload_mbps" field.
+func (u *UserUpsertBulk) AddRequestUploadMbps(v int) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.AddRequestUploadMbps(v)
+	})
+}
+
+// UpdateRequestUploadMbps sets the "request_upload_mbps" field to the value that was provided on create.
+func (u *UserUpsertBulk) UpdateRequestUploadMbps() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateRequestUploadMbps()
+	})
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (u *UserUpsertBulk) SetUserUploadMbps(v int) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.SetUserUploadMbps(v)
+	})
+}
+
+// AddUserUploadMbps adds v to the "user_upload_mbps" field.
+func (u *UserUpsertBulk) AddUserUploadMbps(v int) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.AddUserUploadMbps(v)
+	})
+}
+
+// UpdateUserUploadMbps sets the "user_upload_mbps" field to the value that was provided on create.
+func (u *UserUpsertBulk) UpdateUserUploadMbps() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateUserUploadMbps()
 	})
 }
 

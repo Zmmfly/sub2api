@@ -3787,6 +3787,36 @@
 
         <!-- Tab: Users -->
         <div v-show="activeTab === 'users'" class="space-y-6">
+          <section class="card divide-y divide-gray-100 dark:divide-dark-700">
+            <div class="flex items-center justify-between gap-4 px-6 py-4">
+              <div>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                  {{ t("requestThrottle.title") }}
+                </h2>
+                <p id="request-throttle-hint" class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                  {{ t("requestThrottle.hint") }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.request_throttle_enabled"
+                :aria-label="t('requestThrottle.title')"
+                aria-describedby="request-throttle-hint"
+                data-test="request-throttle-enabled"
+              />
+            </div>
+            <div class="flex flex-col gap-2 px-6 py-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <label for="upload-rate-display-mode" class="text-sm font-medium text-gray-900 dark:text-white">
+                {{ t("requestThrottle.displayMode") }}
+              </label>
+              <Select
+                id="upload-rate-display-mode"
+                v-model="form.upload_rate_display_mode"
+                :options="uploadRateDisplayOptions"
+                :aria-label="t('requestThrottle.displayMode')"
+                class="sm:w-72"
+              />
+            </div>
+          </section>
           <!-- Default Settings -->
           <div class="card">
             <div
@@ -9092,6 +9122,7 @@ import type {
   LoginAgreementDocument,
   NotifyEmailEntry,
   Proxy,
+  UploadRateDisplayMode,
 } from "@/types";
 import type { ProviderInstance } from "@/types/payment";
 import AppLayout from "@/components/layout/AppLayout.vue";
@@ -9806,6 +9837,8 @@ type SettingsForm = Omit<
   channel_monitor_hide_throughput: boolean;
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
+  request_throttle_enabled: boolean;
+  upload_rate_display_mode: UploadRateDisplayMode;
   smtp_password: string;
   turnstile_secret_key: string;
   tencent_captcha_app_secret_key: string;
@@ -9858,6 +9891,14 @@ function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] 
   return listPlatformIds().filter((platform) => !!map?.[platform]);
 }
 
+let savedRequestThrottleEnabled = false;
+let savedUploadRateDisplayMode: UploadRateDisplayMode = "always";
+const uploadRateDisplayOptions = computed(() => [
+  { value: "when_throttled", label: t("requestThrottle.displayWhenThrottled") },
+  { value: "hidden", label: t("requestThrottle.displayHidden") },
+  { value: "always", label: t("requestThrottle.displayAlways") },
+]);
+
 const form = reactive<SettingsForm>({
   registration_enabled: true,
   email_verify_enabled: false,
@@ -9887,6 +9928,8 @@ const form = reactive<SettingsForm>({
   affiliate_rebate_duration_days: 0,
   affiliate_rebate_per_invitee_cap: 0,
   affiliate_admin_recharge_enabled: false,
+  request_throttle_enabled: false,
+  upload_rate_display_mode: "always",
   default_concurrency: 1,
   default_subscriptions: [],
   force_email_on_third_party_signup: false,
@@ -11149,6 +11192,10 @@ async function loadSettings() {
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
+    savedRequestThrottleEnabled = settings.request_throttle_enabled ?? false;
+    form.request_throttle_enabled = savedRequestThrottleEnabled;
+    savedUploadRateDisplayMode = settings.upload_rate_display_mode ?? "always";
+    form.upload_rate_display_mode = savedUploadRateDisplayMode;
     syncCaptchaProviderSelection();
     if (!form.claude_oauth_system_prompt_blocks?.trim()) {
       form.claude_oauth_system_prompt_blocks =
@@ -11957,6 +12004,13 @@ async function saveSettings() {
       allow_user_view_error_requests: form.allow_user_view_error_requests,
     };
 
+    if (form.request_throttle_enabled !== savedRequestThrottleEnabled) {
+      payload.request_throttle_enabled = form.request_throttle_enabled;
+    }
+    if (form.upload_rate_display_mode !== savedUploadRateDisplayMode) {
+      payload.upload_rate_display_mode = form.upload_rate_display_mode;
+    }
+
     // 仅当 openai_fast_policy_settings 已成功从后端加载时才回写，
     // 否则省略整个字段，让后端保留既有规则（含默认值）。
     if (openaiFastPolicyLoaded.value) {
@@ -12007,6 +12061,12 @@ async function saveSettings() {
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
+    savedRequestThrottleEnabled =
+      updated.request_throttle_enabled ?? payload.request_throttle_enabled ?? savedRequestThrottleEnabled;
+    form.request_throttle_enabled = savedRequestThrottleEnabled;
+    savedUploadRateDisplayMode =
+      updated.upload_rate_display_mode ?? payload.upload_rate_display_mode ?? savedUploadRateDisplayMode;
+    form.upload_rate_display_mode = savedUploadRateDisplayMode;
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
     form.account_scheduling_thresholds = normalizeAccountSchedulingThresholdsMap(

@@ -93,7 +93,7 @@ func TestOpsRuntimeSettingsAdministrativeUpdatesAreImmediatelyVisible(t *testing
 	svc := &OpsService{}
 	svc.initRuntimeSettings(context.Background())
 
-	svc.SetMonitoringEnabled(false)
+	svc.SetMonitoringEnabled(false, true)
 	if svc.IsMonitoringEnabled(context.Background()) {
 		t.Fatal("monitoring update was not visible")
 	}
@@ -110,6 +110,35 @@ func TestOpsRuntimeSettingsAdministrativeUpdatesAreImmediatelyVisible(t *testing
 	}
 	if svc.IsMonitoringEnabled(context.Background()) {
 		t.Fatal("advanced update overwrote monitoring setting")
+	}
+}
+
+func TestOpsRealtimeSwitchUsesSnapshotWhilePolling(t *testing.T) {
+	repo := newRuntimeSettingRepoStub()
+	repo.values[SettingKeyOpsRealtimeMonitoringEnabled] = "off"
+	svc := &OpsService{settingRepo: repo}
+	svc.initRuntimeSettings(t.Context())
+	for range 1000 {
+		if svc.IsRealtimeMonitoringEnabled(t.Context()) {
+			t.Fatal("disabled realtime switch was not applied")
+		}
+	}
+	if repo.getValueCalls != 0 || repo.getMultipleCalls != 1 {
+		t.Fatalf("polling reread settings: get=%d batches=%d", repo.getValueCalls, repo.getMultipleCalls)
+	}
+	svc.storeAdvancedSettingsSnapshot(defaultOpsAdvancedSettings())
+	if svc.IsRealtimeMonitoringEnabled(t.Context()) {
+		t.Fatal("saving advanced settings enabled realtime monitoring")
+	}
+	svc.SetMonitoringEnabled(true, true)
+	if !svc.IsRealtimeMonitoringEnabled(t.Context()) {
+		t.Fatal("local settings edit did not take effect")
+	}
+	if err := svc.RefreshRuntimeSettings(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if svc.IsRealtimeMonitoringEnabled(t.Context()) {
+		t.Fatal("replica refresh did not apply the stored realtime switch")
 	}
 }
 

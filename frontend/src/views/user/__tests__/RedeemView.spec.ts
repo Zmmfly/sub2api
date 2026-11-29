@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import RedeemView from '../RedeemView.vue'
 
-const { redeem, getHistory, refreshUser, fetchActiveSubscriptions, showError, showWarning, showSuccess } = vi.hoisted(() => ({
+const { redeem, getHistory, refreshUser, fetchActiveSubscriptions, getPublicSettings, showError, showWarning, showSuccess } = vi.hoisted(() => ({
   redeem: vi.fn(),
   getHistory: vi.fn(),
   refreshUser: vi.fn(),
   fetchActiveSubscriptions: vi.fn(),
+  getPublicSettings: vi.fn(),
   showError: vi.fn(),
   showWarning: vi.fn(),
   showSuccess: vi.fn(),
@@ -14,10 +15,10 @@ const { redeem, getHistory, refreshUser, fetchActiveSubscriptions, showError, sh
 
 vi.mock('@/api', () => ({
   redeemAPI: { redeem, getHistory },
-  authAPI: { getPublicSettings: vi.fn().mockResolvedValue({}) },
+  authAPI: { getPublicSettings },
 }))
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ user: { balance: 10, concurrency: 2 }, refreshUser }),
+  useAuthStore: () => ({ user: { balance: 10, concurrency: 2, request_upload_mbps: 3, user_upload_mbps: 7 }, refreshUser }),
 }))
 vi.mock('@/stores/subscriptions', () => ({
   useSubscriptionStore: () => ({ fetchActiveSubscriptions }),
@@ -44,6 +45,7 @@ async function submitCode() {
 describe('RedeemView refresh after redemption', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    getPublicSettings.mockResolvedValue({})
     redeem.mockResolvedValue({ type: 'balance', value: 20, message: 'Code applied' })
     getHistory.mockResolvedValue({ items: [], total: 0 })
     refreshUser.mockResolvedValue({ balance: 30, concurrency: 2 })
@@ -55,7 +57,7 @@ describe('RedeemView refresh after redemption', () => {
     vi.restoreAllMocks()
   })
 
-  it.each(['balance', 'concurrency', 'subscription'])(
+  it.each(['balance', 'concurrency', 'request_upload_mbps', 'user_upload_mbps', 'subscription'])(
     'keeps a successful %s redemption when profile refresh fails', async (type) => {
       redeem.mockResolvedValue({ type, value: 20, message: 'Code applied' })
       refreshUser.mockRejectedValue({ status: 503, message: 'Service unavailable' })
@@ -75,6 +77,10 @@ describe('RedeemView refresh after redemption', () => {
       expect((wrapper.get('input#code').element as HTMLInputElement).disabled).toBe(false)
       expect(getHistory).toHaveBeenCalledTimes(2)
       expect(wrapper.text()).toContain('REDEEM-C...')
+      if (type === 'request_upload_mbps' || type === 'user_upload_mbps') {
+        expect(wrapper.text()).toContain(`requestThrottle.${type} +20 Mbps`)
+        expect(wrapper.findAll('p').filter(p => p.text() === '+20 Mbps')).toHaveLength(1)
+      }
       if (type === 'subscription') {
         expect(fetchActiveSubscriptions).toHaveBeenCalledWith(true)
       } else {
@@ -83,6 +89,16 @@ describe('RedeemView refresh after redemption', () => {
       wrapper.unmount()
     }
   )
+
+  it.each([false, true])('shows the current upload limits only when throttling is enabled (%s)', async (enabled) => {
+    getPublicSettings.mockResolvedValue({ request_throttle_enabled: enabled, contact_info: 'Support' })
+    const wrapper = await submitCode()
+    expect(getPublicSettings).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('Support')
+    expect(wrapper.text().includes('requestThrottle.request_upload_mbps · 3 Mbps')).toBe(enabled)
+    expect(wrapper.text().includes('requestThrottle.user_upload_mbps · 7 Mbps')).toBe(enabled)
+    wrapper.unmount()
+  })
 
   it('pages on the server, changes size, and resets page and total after redeeming', async () => {
     getHistory.mockResolvedValue({ items: [], total: 101 })

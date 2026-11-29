@@ -118,6 +118,9 @@ func normalizeUserRole(role, fallback string) (string, error) {
 }
 
 func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInput) (*User, error) {
+	if err := validateUploadRates(input.RequestUploadMbps, input.UserUploadMbps); err != nil {
+		return nil, err
+	}
 	balance := 0.0
 	if input.Balance != nil {
 		balance = *input.Balance
@@ -132,15 +135,17 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 	}
 
 	user := &User{
-		Email:         input.Email,
-		Username:      input.Username,
-		Notes:         input.Notes,
-		Role:          role,
-		Balance:       balance,
-		Concurrency:   input.Concurrency,
-		RPMLimit:      input.RPMLimit,
-		Status:        StatusActive,
-		AllowedGroups: input.AllowedGroups,
+		Email:             input.Email,
+		Username:          input.Username,
+		Notes:             input.Notes,
+		Role:              role,
+		Balance:           balance,
+		Concurrency:       input.Concurrency,
+		RPMLimit:          input.RPMLimit,
+		RequestUploadMbps: initialUploadMbps(input.RequestUploadMbps),
+		UserUploadMbps:    initialUploadMbps(input.UserUploadMbps),
+		Status:            StatusActive,
+		AllowedGroups:     input.AllowedGroups,
 
 		RestrictPublicGroups: input.RestrictPublicGroups,
 	}
@@ -210,6 +215,9 @@ func (s *adminServiceImpl) assignDefaultSubscriptions(ctx context.Context, userI
 }
 
 func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *UpdateUserInput) (*User, error) {
+	if err := validateUploadRates(input.RequestUploadMbps, input.UserUploadMbps); err != nil {
+		return nil, err
+	}
 	// 校验用户专属分组倍率：必须 > 0（nil 合法，表示清除专属倍率）
 	if input.GroupRates != nil {
 		for groupID, rate := range input.GroupRates {
@@ -290,6 +298,14 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		user.RPMLimit = *input.RPMLimit
 		fields.RPMLimit = true
 	}
+	if input.RequestUploadMbps != nil {
+		user.RequestUploadMbps = *input.RequestUploadMbps
+		fields.RequestUploadMbps = true
+	}
+	if input.UserUploadMbps != nil {
+		user.UserUploadMbps = *input.UserUploadMbps
+		fields.UserUploadMbps = true
+	}
 
 	if input.AllowedGroups != nil {
 		user.AllowedGroups = *input.AllowedGroups
@@ -322,7 +338,7 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	if s.authCacheInvalidator != nil {
 		// RPMLimit 直接参与 billing_cache_service.checkRPM 的三级级联，
 		// allowed_groups 参与 API Key 专属分组授权判断；不失效缓存会让修改在一个 L2 TTL 内失去效果。
-		if user.Concurrency != oldConcurrency || user.Status != oldStatus || user.Role != oldRole || user.RPMLimit != oldRPMLimit || user.RestrictPublicGroups != oldRestrictPublicGroups || !sameInt64Set(user.AllowedGroups, oldAllowedGroups) {
+		if fields.RequestUploadMbps || fields.UserUploadMbps || user.Concurrency != oldConcurrency || user.Status != oldStatus || user.Role != oldRole || user.RPMLimit != oldRPMLimit || user.RestrictPublicGroups != oldRestrictPublicGroups || !sameInt64Set(user.AllowedGroups, oldAllowedGroups) {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, user.ID)
 		}
 	}
@@ -495,9 +511,12 @@ func (s *adminServiceImpl) BatchUpdateConcurrency(ctx context.Context, userIDs [
 	return affected, nil
 }
 
-func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error) {
-	if concurrency == nil && rpmLimit == nil {
-		return 0, fmt.Errorf("at least one of concurrency or rpm_limit is required")
+func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int64, limits UserLimitUpdates) (int, error) {
+	if limits == (UserLimitUpdates{}) {
+		return 0, fmt.Errorf("at least one user limit is required")
+	}
+	if err := validateUploadRates(limits.RequestUploadMbps, limits.UserUploadMbps); err != nil {
+		return 0, err
 	}
 
 	cleaned := make([]int64, 0, len(userIDs))
@@ -516,7 +535,7 @@ func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int6
 		return 0, nil
 	}
 
-	affected, err := s.userRepo.BatchUpdateLimits(ctx, cleaned, concurrency, rpmLimit)
+	affected, err := s.userRepo.BatchUpdateLimits(ctx, cleaned, limits)
 	if err != nil {
 		return 0, err
 	}
@@ -1268,6 +1287,9 @@ func (s *adminServiceImpl) GetRedeemCode(ctx context.Context, id int64) (*Redeem
 }
 
 func (s *adminServiceImpl) GenerateRedeemCodes(ctx context.Context, input *GenerateRedeemCodesInput) ([]RedeemCode, error) {
+	if err := validateUploadRedeemValue(input.Type, input.Value); err != nil {
+		return nil, err
+	}
 	if input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now()) {
 		return nil, ErrRedeemCodeExpired
 	}

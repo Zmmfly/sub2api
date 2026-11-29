@@ -1,12 +1,47 @@
 package handler
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"testing/iotest"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestGrokStandaloneSearchUploadErrors(t *testing.T) {
+	handler := &GatewayHandler{}
+	router := gin.New()
+	router.POST("/v1/web_search", handler.WebSearch)
+	router.POST("/v1/x_search", handler.XSearch)
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		body   io.Reader
+		status int
+		retry  string
+	}{
+		{"timeout", "/v1/web_search", iotest.ErrReader(os.ErrDeadlineExceeded), http.StatusRequestTimeout, ""},
+		{"coordinator unavailable", "/v1/x_search", iotest.ErrReader(uploadrate.ErrUnavailable), http.StatusServiceUnavailable, "1"},
+		{"malformed JSON", "/v1/x_search", strings.NewReader("{"), http.StatusBadRequest, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, tc.path, tc.body))
+			require.Equal(t, tc.status, recorder.Code)
+			require.Equal(t, tc.retry, recorder.Header().Get("Retry-After"))
+			require.Equal(t, "invalid_request_error", gjson.Get(recorder.Body.String(), "error.type").String())
+		})
+	}
+}
 
 func TestBuildGrokXSearchResponsesBody(t *testing.T) {
 	t.Parallel()

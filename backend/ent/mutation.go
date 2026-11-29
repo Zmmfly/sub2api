@@ -49282,6 +49282,10 @@ type UserMutation struct {
 	addtotal_recharged            *float64
 	rpm_limit                     *int
 	addrpm_limit                  *int
+	request_upload_mbps           *int
+	addrequest_upload_mbps        *int
+	user_upload_mbps              *int
+	adduser_upload_mbps           *int
 	clearedFields                 map[string]struct{}
 	api_keys                      map[int64]struct{}
 	removedapi_keys               map[int64]struct{}
@@ -50524,6 +50528,118 @@ func (m *UserMutation) ResetRpmLimit() {
 	m.addrpm_limit = nil
 }
 
+// SetRequestUploadMbps sets the "request_upload_mbps" field.
+func (m *UserMutation) SetRequestUploadMbps(i int) {
+	m.request_upload_mbps = &i
+	m.addrequest_upload_mbps = nil
+}
+
+// RequestUploadMbps returns the value of the "request_upload_mbps" field in the mutation.
+func (m *UserMutation) RequestUploadMbps() (r int, exists bool) {
+	v := m.request_upload_mbps
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRequestUploadMbps returns the old "request_upload_mbps" field's value of the User entity.
+// If the User object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UserMutation) OldRequestUploadMbps(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRequestUploadMbps is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRequestUploadMbps requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRequestUploadMbps: %w", err)
+	}
+	return oldValue.RequestUploadMbps, nil
+}
+
+// AddRequestUploadMbps adds i to the "request_upload_mbps" field.
+func (m *UserMutation) AddRequestUploadMbps(i int) {
+	if m.addrequest_upload_mbps != nil {
+		*m.addrequest_upload_mbps += i
+	} else {
+		m.addrequest_upload_mbps = &i
+	}
+}
+
+// AddedRequestUploadMbps returns the value that was added to the "request_upload_mbps" field in this mutation.
+func (m *UserMutation) AddedRequestUploadMbps() (r int, exists bool) {
+	v := m.addrequest_upload_mbps
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetRequestUploadMbps resets all changes to the "request_upload_mbps" field.
+func (m *UserMutation) ResetRequestUploadMbps() {
+	m.request_upload_mbps = nil
+	m.addrequest_upload_mbps = nil
+}
+
+// SetUserUploadMbps sets the "user_upload_mbps" field.
+func (m *UserMutation) SetUserUploadMbps(i int) {
+	m.user_upload_mbps = &i
+	m.adduser_upload_mbps = nil
+}
+
+// UserUploadMbps returns the value of the "user_upload_mbps" field in the mutation.
+func (m *UserMutation) UserUploadMbps() (r int, exists bool) {
+	v := m.user_upload_mbps
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUserUploadMbps returns the old "user_upload_mbps" field's value of the User entity.
+// If the User object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UserMutation) OldUserUploadMbps(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUserUploadMbps is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUserUploadMbps requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUserUploadMbps: %w", err)
+	}
+	return oldValue.UserUploadMbps, nil
+}
+
+// AddUserUploadMbps adds i to the "user_upload_mbps" field.
+func (m *UserMutation) AddUserUploadMbps(i int) {
+	if m.adduser_upload_mbps != nil {
+		*m.adduser_upload_mbps += i
+	} else {
+		m.adduser_upload_mbps = &i
+	}
+}
+
+// AddedUserUploadMbps returns the value that was added to the "user_upload_mbps" field in this mutation.
+func (m *UserMutation) AddedUserUploadMbps() (r int, exists bool) {
+	v := m.adduser_upload_mbps
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetUserUploadMbps resets all changes to the "user_upload_mbps" field.
+func (m *UserMutation) ResetUserUploadMbps() {
+	m.user_upload_mbps = nil
+	m.adduser_upload_mbps = nil
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by ids.
 func (m *UserMutation) AddAPIKeyIDs(ids ...int64) {
 	if m.api_keys == nil {
@@ -51260,7 +51376,7 @@ func (m *UserMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UserMutation) Fields() []string {
-	fields := make([]string, 0, 25)
+	fields := make([]string, 0, 27)
 	if m.created_at != nil {
 		fields = append(fields, user.FieldCreatedAt)
 	}
@@ -51336,6 +51452,12 @@ func (m *UserMutation) Fields() []string {
 	if m.rpm_limit != nil {
 		fields = append(fields, user.FieldRpmLimit)
 	}
+	if m.request_upload_mbps != nil {
+		fields = append(fields, user.FieldRequestUploadMbps)
+	}
+	if m.user_upload_mbps != nil {
+		fields = append(fields, user.FieldUserUploadMbps)
+	}
 	return fields
 }
 
@@ -51394,6 +51516,10 @@ func (m *UserMutation) Field(name string) (ent.Value, bool) {
 		return m.TotalRecharged()
 	case user.FieldRpmLimit:
 		return m.RpmLimit()
+	case user.FieldRequestUploadMbps:
+		return m.RequestUploadMbps()
+	case user.FieldUserUploadMbps:
+		return m.UserUploadMbps()
 	}
 	return nil, false
 }
@@ -51453,6 +51579,10 @@ func (m *UserMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldTotalRecharged(ctx)
 	case user.FieldRpmLimit:
 		return m.OldRpmLimit(ctx)
+	case user.FieldRequestUploadMbps:
+		return m.OldRequestUploadMbps(ctx)
+	case user.FieldUserUploadMbps:
+		return m.OldUserUploadMbps(ctx)
 	}
 	return nil, fmt.Errorf("unknown User field %s", name)
 }
@@ -51637,6 +51767,20 @@ func (m *UserMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetRpmLimit(v)
 		return nil
+	case user.FieldRequestUploadMbps:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRequestUploadMbps(v)
+		return nil
+	case user.FieldUserUploadMbps:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUserUploadMbps(v)
+		return nil
 	}
 	return fmt.Errorf("unknown User field %s", name)
 }
@@ -51663,6 +51807,12 @@ func (m *UserMutation) AddedFields() []string {
 	if m.addrpm_limit != nil {
 		fields = append(fields, user.FieldRpmLimit)
 	}
+	if m.addrequest_upload_mbps != nil {
+		fields = append(fields, user.FieldRequestUploadMbps)
+	}
+	if m.adduser_upload_mbps != nil {
+		fields = append(fields, user.FieldUserUploadMbps)
+	}
 	return fields
 }
 
@@ -51683,6 +51833,10 @@ func (m *UserMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedTotalRecharged()
 	case user.FieldRpmLimit:
 		return m.AddedRpmLimit()
+	case user.FieldRequestUploadMbps:
+		return m.AddedRequestUploadMbps()
+	case user.FieldUserUploadMbps:
+		return m.AddedUserUploadMbps()
 	}
 	return nil, false
 }
@@ -51733,6 +51887,20 @@ func (m *UserMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddRpmLimit(v)
+		return nil
+	case user.FieldRequestUploadMbps:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddRequestUploadMbps(v)
+		return nil
+	case user.FieldUserUploadMbps:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddUserUploadMbps(v)
 		return nil
 	}
 	return fmt.Errorf("unknown User numeric field %s", name)
@@ -51874,6 +52042,12 @@ func (m *UserMutation) ResetField(name string) error {
 		return nil
 	case user.FieldRpmLimit:
 		m.ResetRpmLimit()
+		return nil
+	case user.FieldRequestUploadMbps:
+		m.ResetRequestUploadMbps()
+		return nil
+	case user.FieldUserUploadMbps:
+		m.ResetUserUploadMbps()
 		return nil
 	}
 	return fmt.Errorf("unknown User field %s", name)

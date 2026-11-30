@@ -227,6 +227,7 @@ func TestOpenAIWSClientTrafficPooledModesTurnsAreSeparate(t *testing.T) {
 }
 
 func TestOpenAIWSClientTrafficPassthroughMeasuresUpstreamSocketPerTurn(t *testing.T) {
+	const eventsPerTurn = 3
 	upstream := newWSTrafficUpstream(t, coderws.CompressionDisabled, func(request []byte, index int) ([][]byte, bool) {
 		return wsTrafficCompletedTurn(t, fmt.Sprintf("resp_passthrough_%d", index+1), strings.Repeat("p", 30*(index+1))), false
 	})
@@ -242,10 +243,15 @@ func TestOpenAIWSClientTrafficPassthroughMeasuresUpstreamSocketPerTurn(t *testin
 	first := upstream.mark()
 	turn1 := client.turn(t, `{"type":"response.create","model":"gpt-5.1","input":"first passthrough turn"}`)
 	ingress.waitTurns(t, 1)
+	require.Equal(t, "response.completed", turn1.terminal)
+	// The upstream fixture records each payload after the socket write returns.
+	require.Eventually(t, func() bool { return upstream.mark().sent == first.sent+eventsPerTurn }, time.Second, time.Millisecond)
 	upstreamRequest1, upstreamResponse1 := upstream.since(first)
 	second := upstream.mark()
 	turn2 := client.turn(t, `{"type":"response.create","model":"gpt-5.1","input":"second"}`)
 	turns := ingress.waitTurns(t, 2)
+	require.Equal(t, "response.completed", turn2.terminal)
+	require.Eventually(t, func() bool { return upstream.mark().sent == second.sent+eventsPerTurn }, time.Second, time.Millisecond)
 	upstreamRequest2, upstreamResponse2 := upstream.since(second)
 	require.NoError(t, client.conn.Close(coderws.StatusNormalClosure, ""))
 	_ = ingress.waitDone(t)

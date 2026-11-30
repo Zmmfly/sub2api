@@ -35,7 +35,7 @@ func TestThrottledHTTP1EarlyResponseStopsUnreadUpload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 					t.Fatal(err)
 				}
@@ -59,7 +59,7 @@ func TestThrottledHTTP1EarlyResponseStopsUnreadUpload(t *testing.T) {
 				if _, err := io.ReadAll(resp.Body); err != nil {
 					t.Fatal(err)
 				}
-				resp.Body.Close()
+				_ = resp.Body.Close()
 				if _, err := reader.ReadByte(); err != io.EOF {
 					t.Fatalf("connection still drains the rejected upload: %v", err)
 				}
@@ -89,7 +89,7 @@ func TestThrottledHTTP1DrainsOnlyApplicationReads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 			reader := bufio.NewReader(conn)
 			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\n")
@@ -107,7 +107,7 @@ func TestThrottledHTTP1DrainsOnlyApplicationReads(t *testing.T) {
 				_, _ = io.WriteString(conn, "data")
 			}
 			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if err != nil || string(body) != "POST" {
 				t.Fatalf("first response %q: %v", body, err)
 			}
@@ -119,7 +119,7 @@ func TestThrottledHTTP1DrainsOnlyApplicationReads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("keep-alive connection not reusable: %v", err)
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			body, err = io.ReadAll(resp.Body)
 			if err != nil || string(body) != "GET" {
 				t.Fatalf("next response %q: %v", body, err)
@@ -150,7 +150,7 @@ func TestThrottledHTTP2EarlyResponseKeepsConnection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	reader, writer := io.Pipe()
-	defer writer.Close()
+	defer func() { _ = writer.Close() }()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, reader)
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestThrottledHTTP2EarlyResponseKeepsConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err != nil || !bytes.Equal(body, []byte("POST")) {
 		t.Fatalf("first response %q: %v", body, err)
 	}
@@ -169,7 +169,7 @@ func TestThrottledHTTP2EarlyResponseKeepsConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err = io.ReadAll(resp.Body)
 	if err != nil || strings.TrimSpace(string(body)) != "GET" {
 		t.Fatalf("next response %q: %v", body, err)

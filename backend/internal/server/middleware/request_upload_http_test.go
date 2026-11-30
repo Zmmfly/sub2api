@@ -139,7 +139,7 @@ func postUpload(ctx context.Context, server *httptest.Server, path, credential, 
 	if err != nil {
 		return uploadHTTPResult{err: err}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	start := time.Now()
 	body, err := io.ReadAll(resp.Body)
 	return uploadHTTPResult{err: err, status: resp.StatusCode, proto: resp.ProtoMajor, header: resp.Header, body: string(body), downloadTime: time.Since(start)}
@@ -214,13 +214,13 @@ func TestRequestUploadHTTPStalledBodyStillReturns408(t *testing.T) {
 		server := newUploadHTTPServer(t, client, nil, settings, service.User{}, 100*time.Millisecond, false)
 		conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
 		require.NoError(t, err)
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 		_, err = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: localhost\r\nx-api-key: primary-key\r\nContent-Length: 1000\r\n\r\n{", uploadChatPath)
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		body, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
@@ -231,14 +231,14 @@ func TestRequestUploadHTTPStalledBodyStillReturns408(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		r, w := io.Pipe()
-		defer w.Close()
+		defer func() { _ = w.Close() }()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+uploadGooglePath, r)
 		require.NoError(t, err)
 		req.Header.Set("x-goog-api-key", "second-key")
 		go func() { _, _ = io.WriteString(w, "{") }()
 		resp, err := server.Client().Do(req)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		body, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		require.Equal(t, 2, resp.ProtoMajor)
@@ -271,7 +271,12 @@ func TestRequestUploadHTTPBackpressureReachesClient(t *testing.T) {
 	})
 	server := httptest.NewUnstartedServer(router)
 	server.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
-		if err := conn.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+		tcpConn, ok := conn.(*net.TCPConn)
+		if !ok {
+			t.Errorf("expected a TCP server connection, got %T", conn)
+			return ctx
+		}
+		if err := tcpConn.SetReadBuffer(64 << 10); err != nil {
 			t.Errorf("configure test receive buffer: %v", err)
 		}
 		return ctx
@@ -280,9 +285,11 @@ func TestRequestUploadHTTPBackpressureReachesClient(t *testing.T) {
 	defer server.Close()
 	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(12*time.Second)))
-	require.NoError(t, conn.(*net.TCPConn).SetWriteBuffer(32<<10))
+	tcpConn, ok := conn.(*net.TCPConn)
+	require.True(t, ok, "expected a TCP client connection, got %T", conn)
+	require.NoError(t, tcpConn.SetWriteBuffer(32<<10))
 	const size = 2 << 20
 	_, err = fmt.Fprintf(conn, "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n", size)
 	require.NoError(t, err)
@@ -295,7 +302,7 @@ func TestRequestUploadHTTPBackpressureReachesClient(t *testing.T) {
 	require.GreaterOrEqual(t, elapsed, 1300*time.Millisecond, "large client write completed before the gateway consumed its paced bytes")
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusNoContent, resp.StatusCode)
 	require.Equal(t, strconv.Itoa(size), resp.Header.Get("X-Upload-Bytes"))
 }

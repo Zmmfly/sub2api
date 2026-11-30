@@ -41,11 +41,11 @@ func RequestUploadPolicy(settings *service.SettingService, client *redis.Client,
 
 // ApplyUserUploadThrottle installs pacing after authenticating an external request.
 func ApplyUserUploadThrottle(c *gin.Context, user *service.User, refresh func(context.Context) (*service.User, error)) {
-	value, exists := c.Get(requestUploadPolicyKey)
-	if !exists {
+	value, _ := c.Get(requestUploadPolicyKey)
+	policy, ok := value.(*requestUploadPolicy)
+	if !ok || policy == nil {
 		return
 	}
-	policy := value.(*requestUploadPolicy)
 	ws := httpguts.HeaderValuesContainsToken(c.Request.Header.Values("Upgrade"), "websocket")
 	ctx := c.Request.Context()
 	userID := user.ID
@@ -133,7 +133,7 @@ func (w *uploadResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	// Frames pipelined with the upgrade may already be in Go's HTTP reader.
 	// Move that prefix behind the throttle before the WS library resets it.
 	if n := rw.Reader.Buffered(); n > 0 {
-		prefix, _ := rw.Reader.Peek(n)
+		prefix, _ := rw.Peek(n)
 		source = io.MultiReader(bytes.NewReader(bytes.Clone(prefix)), conn)
 	}
 	ctx, cancel := context.WithCancel(w.ctx)

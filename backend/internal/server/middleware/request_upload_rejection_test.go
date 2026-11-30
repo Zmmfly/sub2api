@@ -58,14 +58,14 @@ func TestRequestUploadHTTPGroupAndBudgetRejectionsBeforeBody(t *testing.T) {
 		t.Run(tc.credential, func(t *testing.T) {
 			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
 			require.NoError(t, err)
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
 			// Keep the body unfinished and the write side open until the rejection arrives.
 			_, err = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: %s\r\nContent-Length: 4096\r\n\r\n{", tc.credential)
 			require.NoError(t, err)
 			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 			require.NoError(t, err, "admission must reject without waiting for the upload to finish")
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			var body ErrorResponse
 			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
 			require.Equal(t, tc.status, resp.StatusCode)

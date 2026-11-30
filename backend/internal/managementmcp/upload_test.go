@@ -133,13 +133,13 @@ func TestMCPUploadFailureOnWire(t *testing.T) {
 			}
 			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
 			require.NoError(t, err)
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 			_, err = fmt.Fprintf(conn, "POST /api/v1/mcp HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer writer\r\nContent-Length: %d\r\n\r\n{", tc.length)
 			require.NoError(t, err)
 			res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 			require.NoError(t, err)
-			defer res.Body.Close()
+			defer func() { _ = res.Body.Close() }()
 			require.Equal(t, tc.status, res.StatusCode)
 			if tc.status == http.StatusServiceUnavailable {
 				require.Equal(t, "1", res.Header.Get("Retry-After"))

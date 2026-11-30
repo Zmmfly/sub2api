@@ -239,7 +239,11 @@ func (m *Meter) Rates(ctx context.Context, ids []int64) (map[int64]float64, erro
 				if v == nil {
 					continue
 				}
-				n, err := strconv.ParseInt(v.(string), 10, 64)
+				value, ok := v.(string)
+				if !ok {
+					return nil, fmt.Errorf("unexpected upload meter value type %T", v)
+				}
+				n, err := strconv.ParseInt(value, 10, 64)
 				if err != nil {
 					return nil, err
 				}

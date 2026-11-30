@@ -25,6 +25,7 @@ const errorMessage = ref('')
 const concurrency = ref<OpsConcurrencyStatsResponse | null>(null)
 const availability = ref<OpsAccountAvailabilityStatsResponse | null>(null)
 const userConcurrency = ref<OpsUserConcurrencyStatsResponse | null>(null)
+const requestedUploaderDetails = new Set<string>()
 
 // 用户视图开关
 const showByUser = ref(false)
@@ -307,9 +308,26 @@ watch(
 watch(
   () => showByUser.value,
   () => {
+    requestedUploaderDetails.clear()
     loadData()
   }
 )
+
+watch([uploadSnapshot, loading], ([sample, busy]) => {
+  if (!showByUser.value || !sample?.enabled || !userConcurrency.value?.enabled) return
+  const rates = sample.upload_mbps_by_user
+  for (const id of requestedUploaderDetails) {
+    if (!(rates[id] > 0)) requestedUploaderDetails.delete(id)
+  }
+  if (busy) return
+
+  // A new upload can appear in the live sample before the concurrency snapshot.
+  const users = userConcurrency.value.user
+  const missing = Object.keys(rates).filter(id => rates[id] > 0 && !users[id] && !requestedUploaderDetails.has(id))
+  if (missing.length === 0) return
+  missing.forEach(id => requestedUploaderDetails.add(id))
+  void loadData()
+})
 
 function getLoadBarClass(loadPct: number): string {
   if (loadPct >= 90) return 'bg-red-500 dark:bg-red-600'
@@ -439,11 +457,18 @@ watch(
           <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
             <tr v-for="row in userRows" :key="row.key">
               <td class="px-2 py-1.5">
-                <div class="truncate font-medium text-gray-900 dark:text-white" :title="row.concurrency?.username || row.concurrency?.user_email">
-                  {{ row.concurrency?.username || row.concurrency?.user_email || `#${row.key}` }}
+                <div
+                  v-if="row.concurrency?.username || row.concurrency?.user_email"
+                  class="truncate font-medium text-gray-900 dark:text-white"
+                  :title="row.concurrency.username || row.concurrency.user_email"
+                >
+                  {{ row.concurrency.username || row.concurrency.user_email }}
                 </div>
-                <div v-if="row.concurrency?.username && row.concurrency.user_email" class="truncate text-[10px] text-gray-500 dark:text-gray-400" :title="row.concurrency.user_email">
-                  {{ row.concurrency.user_email }}
+                <div class="flex items-baseline gap-1 text-[10px] text-gray-500 dark:text-gray-400">
+                  <span class="shrink-0 font-mono">#{{ row.key }}</span>
+                  <span v-if="row.concurrency?.username && row.concurrency.user_email" class="truncate" :title="row.concurrency.user_email">
+                    {{ row.concurrency.user_email }}
+                  </span>
                 </div>
                 <span v-if="row.concurrency && row.concurrency.waiting_in_queue > 0" class="rounded-full bg-purple-100 px-1.5 text-[10px] font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-400">
                   {{ t('admin.ops.concurrency.queued', { count: row.concurrency.waiting_in_queue }) }}

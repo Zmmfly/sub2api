@@ -57,6 +57,8 @@ describe('OpsConcurrencyCard user uploads', () => {
 
     expect(names()).toEqual(['Alice', 'Bob', 'Cam', '#9'])
     expect(rates()).toEqual(['0 Mbps', '1.64 Mbps', '2 Mbps', '4.5 Mbps'])
+    expect(rows()[0].get('td').text()).toContain('#1')
+    expect(rows()[1].get('td').text()).toContain('#2')
     expect(rows()[3].findAll('td')[1].text()).toBe('—')
     expect(rows()[1].text()).toContain('admin.ops.concurrency.queued')
     await sortButton.trigger('click')
@@ -67,13 +69,34 @@ describe('OpsConcurrencyCard user uploads', () => {
     expect(names()).toEqual(['Alice', 'Bob'])
     expect(rates()).toEqual(['5.2 Mbps', '0 Mbps'])
     expect(ops.getUserUploadRates).toHaveBeenCalledTimes(2)
-    expect(ops.getUserConcurrencyStats).toHaveBeenCalledTimes(1)
+    expect(ops.getUserConcurrencyStats).toHaveBeenCalledTimes(2)
 
     await wrapper.get('button[title="admin.ops.concurrency.switchToPlatform"]').trigger('click')
     await vi.advanceTimersByTimeAsync(2500)
     expect(ops.getUserUploadRates).toHaveBeenCalledTimes(2)
     expect(ops.getUserUploadRates.mock.lastCall?.[0].signal.aborted).toBe(true)
     wrapper.unmount()
+  })
+
+  it('shows the username and UID for a user who starts uploading after the concurrency snapshot', async () => {
+    const alice = user(1, 'Alice', 4)
+    ops.getUserConcurrencyStats.mockResolvedValueOnce({ enabled: true, user: { 1: alice } })
+      .mockResolvedValue({ enabled: true, user: { 1: alice, 9: user(9, 'Drew', 0) } })
+    ops.getUserUploadRates.mockResolvedValueOnce(upload({})).mockResolvedValue(upload({ 9: 4.5 }))
+    const wrapper = await mountUserView()
+    try {
+      expect(ops.getUserConcurrencyStats).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1000)
+      const identity = wrapper.get('tbody tr:last-child td:first-child')
+      expect(identity.text()).toContain('Drew')
+      expect(identity.text()).toContain('#9')
+      expect(ops.getUserConcurrencyStats).toHaveBeenCalledTimes(2)
+
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(ops.getUserConcurrencyStats).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('keeps the concurrency snapshot when realtime rates are unavailable and resumes with measured zeros', async () => {

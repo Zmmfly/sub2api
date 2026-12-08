@@ -91,7 +91,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		resetBodyView(normalizedBody)
 	}
 	bodyValidated := isOpenAIRequestBodyJSONValidated(c)
-	if !(bodyValidated && requestView.IsObject && !requestView.HasLegacyIngressFields) {
+	if !bodyValidated || !requestView.IsObject || requestView.HasLegacyIngressFields {
 		legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressValidated(s.cfg, body, bodyValidated)
 		if legacyIngressErr != nil {
 			return nil, legacyIngressErr

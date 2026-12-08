@@ -1337,17 +1337,17 @@ func skipOpenAIJSONValueSWAR(data []byte, pos int) (int, bool) {
 		pos++
 		for pos < len(data) {
 			b := data[pos]
-			if b == '"' {
+			switch b {
+			case '"':
 				next, ok := skipOpenAIJSONStringSWAR(data, pos)
 				if !ok {
 					return 0, false
 				}
 				pos = next
 				continue
-			}
-			if b == '{' || b == '[' {
+			case '{', '[':
 				depth++
-			} else if b == '}' || b == ']' {
+			case '}', ']':
 				depth--
 				if depth == 0 {
 					return pos + 1, true
@@ -1621,7 +1621,7 @@ func checkOpenAIResponsesInputReplayAndIDs(input gjson.Result) (needsReasoningCo
 				needsItemIDSanitize = true
 			}
 		}
-		return !(needsReasoningContentFix && needsItemIDSanitize)
+		return !needsReasoningContentFix || !needsItemIDSanitize
 	})
 	if !ok || fallback {
 		return true, true

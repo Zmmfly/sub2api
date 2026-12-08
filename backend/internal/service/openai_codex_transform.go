@@ -2212,8 +2212,8 @@ func applyCodexOAuthTransformRawFastPath(in codexOAuthRawFastPathInput) (codexOA
 				if isOpenAIWebSearchToolType(tType) {
 					topToolsHasWebSearch = true
 				}
-				lowerType := strings.ToLower(tType)
-				if lowerType == "function" {
+				switch strings.ToLower(tType) {
+				case "function":
 					nameVal := item.Get("name")
 					if nameVal.Type != gjson.String || strings.TrimSpace(nameVal.Str) == "" {
 						needsFallback = true
@@ -2229,7 +2229,7 @@ func applyCodexOAuthTransformRawFastPath(in codexOAuthRawFastPathInput) (codexOA
 							return false
 						}
 					}
-				} else if lowerType == "namespace" {
+				case "namespace":
 					checkTools(item.Get("tools"))
 					if needsFallback {
 						return false
@@ -2828,10 +2828,7 @@ func applyCodexOAuthTransformRawFastPath(in codexOAuthRawFastPathInput) (codexOA
 			metaMap["prompt_cache_key"] = pckVal
 		}
 	}
-	metaChanged := false
-	if applyCodexClientMetadata(metaMap, in.Account) {
-		metaChanged = true
-	}
+	metaChanged := applyCodexClientMetadata(metaMap, in.Account)
 	if currentClientPCK, ok := metaMap["prompt_cache_key"].(string); ok {
 		out.ClientPromptCacheKey = currentClientPCK
 	}

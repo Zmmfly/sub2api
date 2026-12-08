@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -143,8 +144,14 @@ class ReleaseMatrixTest(unittest.TestCase):
     def test_manual_release_of_older_tag_warns_and_uses_tag_version(self):
         release.VERSION_FILE.write_text('9.8.6\n')
         args = argparse.Namespace(ref='v9.8.7', dry_run=False, simple=False, allow_version_mismatch=True)
-        with patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs'}), patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, {'GITHUB_OUTPUT': 'outputs'}),
+            patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'),
+            contextlib.redirect_stdout(stdout),
+        ):
             release.plan(args)
+        self.assertIn("::warning::backend/cmd/server/VERSION at v9.8.7 is '9.8.6', expected '9.8.7'", stdout.getvalue())
         output = dict(line.split('=', 1) for line in Path('outputs').read_text().splitlines())
         self.assertEqual(output['version'], '9.8.7')
         self.assertEqual(release.VERSION_FILE.read_text(), '9.8.7\n')

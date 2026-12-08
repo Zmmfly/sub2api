@@ -106,10 +106,19 @@ func newOpsWSTurnTrafficRecorder(c *gin.Context, ops *service.OpsService) *opsWS
 // refreshPlatform resolves the platform as registerOpsTrafficEvent does, after
 // routing (for example a composite decision) updated the request context.
 func (r *opsWSTurnTrafficRecorder) refreshPlatform(c *gin.Context) {
-	if r == nil || c == nil || c.Request == nil {
+	if c == nil || c.Request == nil {
 		return
 	}
-	platform := strings.ToLower(strings.TrimSpace(resolveOpsPlatform(c.Request.Context(), getOpsAPIKey(c), "")))
+	r.refreshPlatformFromContext(c.Request.Context(), getOpsAPIKey(c))
+}
+
+// A multi-platform composite pool resolves the selected route on the attempt,
+// not on the WebSocket handshake context shared by subsequent selections.
+func (r *opsWSTurnTrafficRecorder) refreshPlatformFromContext(ctx context.Context, apiKey *service.APIKey) {
+	if r == nil {
+		return
+	}
+	platform := strings.ToLower(strings.TrimSpace(resolveOpsPlatform(ctx, apiKey, "")))
 	r.platform.Store(&platform)
 }
 

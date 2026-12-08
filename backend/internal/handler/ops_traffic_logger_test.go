@@ -296,3 +296,35 @@ func TestOpsTrafficLedgerPanicBeforeWriteAndAfterSSE(t *testing.T) {
 		require.Nil(t, repo.events[0].Traffic.Downstream.Response.ActualBytes, "outer recovery writes after measurement; unknown, not a fake complete zero")
 	}
 }
+
+func TestOpsTrafficLedgerWebSocketCompositeUsesSelectedAttemptPlatform(t *testing.T) {
+	ops, repo := newTrafficHandlerService(t)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	baseCtx := t.Context()
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(baseCtx)
+	key := &service.APIKey{Group: &service.Group{Platform: service.PlatformComposite}}
+	c.Set(string(middleware.ContextKeyAPIKey), key)
+	recorder := newOpsWSTurnTrafficRecorder(c, ops)
+	require.NotNil(t, recorder)
+
+	for index, platform := range []string{service.PlatformOpenAI, service.PlatformGrok} {
+		account := &service.Account{ID: int64(index + 10), Platform: platform}
+		attemptCtx := compositePoolAttemptContext(baseCtx, account)
+		recorder.refreshPlatformFromContext(attemptCtx, key)
+		require.Equal(t, platform, service.QuotaPlatform(attemptCtx, key))
+		collector := traffic.NewCollector()
+		size := int64(index + 32)
+		collector.Record(traffic.UpstreamRequest, &size, &size, false)
+		collector.Finalize()
+		recorder.record(service.OpenAIWSClientTurnTraffic{AccountID: account.ID, RequestID: platform, Usage: collector.Snapshot()})
+	}
+
+	require.Same(t, baseCtx, c.Request.Context(), "a selected attempt must not replace the handshake context")
+	ops.StopTrafficLedger()
+	require.Len(t, repo.events, 2)
+	for index, event := range repo.events {
+		require.Equal(t, event.RequestID, event.Platform)
+		require.EqualValues(t, index+10, *event.AccountID)
+		require.EqualValues(t, index+32, *event.Traffic.Upstream.Request.ActualBytes)
+	}
+}

@@ -43,7 +43,7 @@ func TestAdminUserUploadLimitsCreateAndEdit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	users := &adminUploadUserRepo{}
 	admin := service.NewAdminService(nil, users, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	h := NewUserHandler(admin, nil, nil, nil, nil, nil, nil)
 	router := gin.New()
 	const path = "/api/v1/admin/users"

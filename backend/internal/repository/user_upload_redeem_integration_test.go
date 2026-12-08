@@ -49,7 +49,7 @@ func TestUserUploadRatesAndRedemption(t *testing.T) {
 	cfg := &config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 600}}
 	authCache := NewAPIKeyCache(testRedis(t))
 	auth := service.NewAPIKeyService(keyRepo, users, nil, nil, nil, authCache, cfg)
-	admin := service.NewAdminService(cfg, users, nil, nil, nil, keyRepo, codes, nil, nil, nil, nil, nil, auth, client, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	admin := service.NewAdminService(cfg, users, nil, nil, nil, keyRepo, codes, nil, nil, nil, nil, nil, auth, client, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	// Leave the optional Redis redeem lock out of this fixture so simultaneous
 	// claimants exercise the database's one-use predicate and atomic addition.
 	redeem := service.NewRedeemService(codes, users, nil, nil, nil, client, auth, nil)

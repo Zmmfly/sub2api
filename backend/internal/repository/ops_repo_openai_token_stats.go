@@ -33,7 +33,23 @@ func (r *opsRepository) GetOpenAITokenStats(ctx context.Context, filter *service
 
 	join, where, baseArgs, next := buildUsageWhere(dashboardFilter, dashboardFilter.StartTime, dashboardFilter.EndTime, 1)
 
-	baseCTE := `
+	args := make([]any, 0, len(baseArgs)+2)
+	args = append(args, baseArgs...)
+
+	var limitClause string
+	if filter.IsTopNMode() {
+		limitClause = fmt.Sprintf("LIMIT $%d", next)
+		args = append(args, filter.TopN)
+	} else {
+		offset := (filter.Page - 1) * filter.PageSize
+		limitClause = fmt.Sprintf("LIMIT $%d OFFSET $%d", next, next+1)
+		args = append(args, filter.PageSize, offset)
+	}
+
+	// Single query scanning usage_logs once: stats is referenced by both paged and total_count
+	// so PostgreSQL materializes the small per-model aggregate once and accurately returns
+	// total_count even when OFFSET >= total or the result set is empty.
+	querySQL := `
 WITH stats AS (
   SELECT
     ul.model AS model,
@@ -51,38 +67,32 @@ WITH stats AS (
   ` + join + `
   ` + where + `
   GROUP BY ul.model
+),
+paged AS (
+  SELECT
+    model,
+    request_count,
+    avg_tokens_per_sec,
+    avg_first_token_ms,
+    total_output_tokens,
+    avg_duration_ms,
+    requests_with_first_token
+  FROM stats
+  ORDER BY request_count DESC, model ASC
+  ` + limitClause + `
 )
-`
-
-	countSQL := baseCTE + `SELECT COUNT(*) FROM stats`
-	var total int64
-	if err := r.db.QueryRowContext(ctx, countSQL, baseArgs...).Scan(&total); err != nil {
-		return nil, err
-	}
-
-	querySQL := baseCTE + `
 SELECT
-  model,
-  request_count,
-  avg_tokens_per_sec,
-  avg_first_token_ms,
-  total_output_tokens,
-  avg_duration_ms,
-  requests_with_first_token
-FROM stats
-ORDER BY request_count DESC, model ASC`
-
-	args := make([]any, 0, len(baseArgs)+2)
-	args = append(args, baseArgs...)
-
-	if filter.IsTopNMode() {
-		querySQL += fmt.Sprintf("\nLIMIT $%d", next)
-		args = append(args, filter.TopN)
-	} else {
-		offset := (filter.Page - 1) * filter.PageSize
-		querySQL += fmt.Sprintf("\nLIMIT $%d OFFSET $%d", next, next+1)
-		args = append(args, filter.PageSize, offset)
-	}
+  p.model,
+  p.request_count,
+  p.avg_tokens_per_sec,
+  p.avg_first_token_ms,
+  p.total_output_tokens,
+  p.avg_duration_ms,
+  p.requests_with_first_token,
+  t.total_count
+FROM (SELECT COUNT(*)::bigint AS total_count FROM stats) t
+LEFT JOIN paged p ON TRUE
+ORDER BY p.request_count DESC, p.model ASC`
 
 	rows, err := r.db.QueryContext(ctx, querySQL, args...)
 	if err != nil {
@@ -90,21 +100,43 @@ ORDER BY request_count DESC, model ASC`
 	}
 	defer func() { _ = rows.Close() }()
 
+	var total int64
 	items := make([]*service.OpsOpenAITokenStatsItem, 0, 32)
 	for rows.Next() {
-		item := &service.OpsOpenAITokenStatsItem{}
-		var avgTPS sql.NullFloat64
-		var avgFirstToken sql.NullFloat64
+		var (
+			model                  sql.NullString
+			requestCount           sql.NullInt64
+			avgTPS                 sql.NullFloat64
+			avgFirstToken          sql.NullFloat64
+			totalOutputTokens      sql.NullInt64
+			avgDurationMs          sql.NullInt64
+			requestsWithFirstToken sql.NullInt64
+			rowTotal               int64
+		)
 		if err := rows.Scan(
-			&item.Model,
-			&item.RequestCount,
+			&model,
+			&requestCount,
 			&avgTPS,
 			&avgFirstToken,
-			&item.TotalOutputTokens,
-			&item.AvgDurationMs,
-			&item.RequestsWithFirstToken,
+			&totalOutputTokens,
+			&avgDurationMs,
+			&requestsWithFirstToken,
+			&rowTotal,
 		); err != nil {
 			return nil, err
+		}
+		total = rowTotal
+		// LEFT JOIN emits one sentinel row with NULL paged columns when stats is empty
+		// or OFFSET >= total_count.
+		if !requestCount.Valid {
+			continue
+		}
+		item := &service.OpsOpenAITokenStatsItem{
+			Model:                  model.String,
+			RequestCount:           requestCount.Int64,
+			TotalOutputTokens:      totalOutputTokens.Int64,
+			AvgDurationMs:          avgDurationMs.Int64,
+			RequestsWithFirstToken: requestsWithFirstToken.Int64,
 		}
 		if avgTPS.Valid {
 			v := avgTPS.Float64

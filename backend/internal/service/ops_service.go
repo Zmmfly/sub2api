@@ -89,6 +89,8 @@ type OpsService struct {
 	trafficLedgerMu      sync.Mutex
 	trafficLedger        *opsTrafficLedger
 	trafficLedgerStopped bool
+
+	openAITokenStatsCache opsOpenAITokenStatsCache
 }
 
 // CleanupReloader 由 OpsCleanupService 实现。

@@ -13,7 +13,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/compresslevel"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -24,13 +26,23 @@ import (
 )
 
 const (
-	headerAcceptEncoding = "Accept-Encoding"
-	headerVary           = "Vary"
-	headerContentLength  = "Content-Length"
+	headerAcceptEncoding  = "Accept-Encoding"
+	headerContentEncoding = "Content-Encoding"
+	headerContentLength   = "Content-Length"
+	headerETag            = "Etag" // canonical MIME header key to avoid per-request canonicalization alloc
+	headerVary            = "Vary"
 
 	// brotliDefaultWindowSize 等价于旧版 brotli 包的 DefaultWindowSize（LGWin=22）；
 	// go.mod 中的 brotli v1.2.0 改为 WriterOptions 结构体传参，此处保持语义一致。
 	brotliDefaultWindowSize = 22
+)
+
+// 按 (encoding, level) 分桶复用压缩器，消除每请求 1~10 MiB 的编码器状态分配。
+// 数组下标直接映射到合法级别范围，无需锁或 map 查找。
+var (
+	gzipWriterPools   [gzip.BestCompression - gzip.HuffmanOnly + 1]sync.Pool
+	zlibWriterPools   [zlib.BestCompression - zlib.HuffmanOnly + 1]sync.Pool
+	brotliWriterPools [brotli.BestCompression - brotli.BestSpeed + 1]sync.Pool
 )
 
 // compressFlusher 统一抽象三种压缩器：压缩写出、冲刷缓冲并关闭压缩流。
@@ -72,15 +84,22 @@ const (
 // 等原有能力，仅覆写与 body 写出相关的方法，在首次写出 body 时惰性启用压缩。
 type compressResponseWriter struct {
 	gin.ResponseWriter
-	encoding   string          // 协商出的编码：br / gzip / deflate
-	ctx        context.Context // Close/Flush 出错时用于记录日志
-	levels     compresslevel.Settings
-	compressor compressFlusher
-	state      compressState
-	traffic    *traffic.Counter
-	head       bool
+	encoding       string          // 协商出的编码：br / gzip / deflate
+	ctx            context.Context // Close/Flush 出错时用于记录日志
+	levels         compresslevel.Settings
+	compressor     compressFlusher
+	compressorPool *sync.Pool
+	state          compressState
+	traffic        *traffic.Counter
+	head           bool
 	// headersPrepared 标记提交前响应头已统一补齐 Vary/ETag，避免重复处理。
 	headersPrepared bool
+	// hasUnflushed 标记自上次 Flush 以来是否向压缩器写入了新字节，
+	// 避免在无新数据时反复触发空 sync flush。
+	hasUnflushed bool
+	// compressFailed 标记压缩器在 Write/Flush 期间是否发生过错误；
+	// 发生过错误的压缩器不会放回 sync.Pool 复用。
+	compressFailed bool
 	// plainSize 记录压缩激活后已接收的明文字节数：
 	// 压缩器可能内部缓冲首帧数据未落盘，底层 writer 的 Size() 暂不变，
 	// 而 failover 等逻辑依赖 c.Writer.Size()/Written() 判断是否已写出数据，
@@ -110,7 +129,7 @@ func ResponseCompress(providers ...compresslevel.Provider) gin.HandlerFunc {
 			return
 		}
 		// RFC 9110 允许 Accept-Encoding 拆成多个头字段，按逗号合并后统一解析
-		encoding := NegotiateContentEncoding(strings.Join(c.Request.Header.Values(headerAcceptEncoding), ","))
+		encoding := negotiateAcceptEncodingHeader(c.Request.Header)
 		// 本源站可能按 Accept-Encoding 选择不同表示，因此所有响应一律标注
 		// Vary：即使是发给未携带该头客户端的 identity 响应也不例外，
 		// 否则共享缓存会把首个 identity 表示复用给支持压缩的客户端。
@@ -145,6 +164,18 @@ func ResponseCompress(providers ...compresslevel.Provider) gin.HandlerFunc {
 	}
 }
 
+func negotiateAcceptEncodingHeader(header http.Header) string {
+	values := header.Values(headerAcceptEncoding)
+	switch len(values) {
+	case 0:
+		return ""
+	case 1:
+		return NegotiateContentEncoding(values[0])
+	default:
+		return NegotiateContentEncoding(strings.Join(values, ","))
+	}
+}
+
 // NegotiateContentEncoding 根据请求 Accept-Encoding 头值协商响应压缩编码，
 // 返回 "br"、"gzip"、"deflate" 之一，或 "" 表示不压缩。
 // 解析规则：编码名大小写不敏感，支持 q 值、多值、逗号分隔与任意空白，
@@ -154,34 +185,116 @@ func ResponseCompress(providers ...compresslevel.Provider) gin.HandlerFunc {
 // 所有候选的有效 q 均为 0 时返回 ""：按 RFC 9110 §12.4.1，此时源站可回 406，
 // 也可有意忽略协商字段、退回默认 identity 表示；本实现选择后者（兼容优先）。
 func NegotiateContentEncoding(acceptEncoding string) string {
-	qvalues := parseAcceptEncoding(acceptEncoding)
-	wildcardQ := 0.0
-	if q, ok := qvalues["*"]; ok {
-		wildcardQ = q
+	// 常见精确头值快路径（零分配）
+	switch acceptEncoding {
+	case "":
+		return ""
+	case "gzip, deflate, br", "gzip, deflate, br, zstd", "br":
+		return "br"
+	case "gzip", "gzip, deflate":
+		return "gzip"
+	case "deflate":
+		return "deflate"
 	}
+
+	var (
+		qBr, qGzip, qDeflate, qIdentity, qWildcard          float64
+		seenBr, seenGzip, seenDeflate, seenIdentity, seenWC bool
+	)
+
+	rem := acceptEncoding
+	for rem != "" {
+		var part string
+		if idx := strings.IndexByte(rem, ','); idx >= 0 {
+			part = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			part = rem
+			rem = ""
+		}
+
+		var params string
+		if idx := strings.IndexByte(part, ';'); idx >= 0 {
+			params = part[idx+1:]
+			part = part[:idx]
+		}
+		coding := strings.TrimSpace(part)
+		if coding == "" {
+			continue
+		}
+
+		switch {
+		case strings.EqualFold(coding, "br"):
+			if !seenBr {
+				seenBr = true
+				qBr = parseAcceptQ(params)
+			}
+		case strings.EqualFold(coding, "gzip") || strings.EqualFold(coding, "x-gzip"):
+			if !seenGzip {
+				seenGzip = true
+				qGzip = parseAcceptQ(params)
+			}
+		case strings.EqualFold(coding, "deflate"):
+			if !seenDeflate {
+				seenDeflate = true
+				qDeflate = parseAcceptQ(params)
+			}
+		case strings.EqualFold(coding, "identity"):
+			if !seenIdentity {
+				seenIdentity = true
+				qIdentity = parseAcceptQ(params)
+			}
+		case coding == "*":
+			if !seenWC {
+				seenWC = true
+				qWildcard = parseAcceptQ(params)
+			}
+		}
+	}
+
+	wildcardQ := 0.0
+	if seenWC {
+		wildcardQ = qWildcard
+	}
+
 	best := ""
 	bestQ := 0.0
 	// 优先级顺序 + 严格大于比较，保证平局时 br > gzip > deflate
-	for _, coding := range [...]string{"br", "gzip", "deflate"} {
-		q, ok := qvalues[coding]
-		if !ok {
-			// 未显式声明的编码按通配 * 的 q 值计（未声明 * 则为 0，即不可接受）
-			q = wildcardQ
-		}
-		if q > 0 && q > bestQ {
-			best, bestQ = coding, q
-		}
+	brQ := wildcardQ
+	if seenBr {
+		brQ = qBr
 	}
+	if brQ > 0 && brQ > bestQ {
+		best, bestQ = "br", brQ
+	}
+
+	gzipQ := wildcardQ
+	if seenGzip {
+		gzipQ = qGzip
+	}
+	if gzipQ > 0 && gzipQ > bestQ {
+		best, bestQ = "gzip", gzipQ
+	}
+
+	deflateQ := wildcardQ
+	if seenDeflate {
+		deflateQ = qDeflate
+	}
+	if deflateQ > 0 && deflateQ > bestQ {
+		best, bestQ = "deflate", deflateQ
+	}
+
 	if best == "" {
 		return ""
 	}
+
 	// identity（不压缩）参与比较的 q：显式声明时用声明值；未声明但存在通配 * 时
 	// 继承通配 q；两者皆未声明时取 0——此时客户端显式列举的编码（任意 q>0）
 	// 总是可接受且优于未声明的 identity，与通用服务器实践一致。
 	identityQ := 0.0
-	if q, ok := qvalues["identity"]; ok {
-		identityQ = q
-	} else if _, hasWildcard := qvalues["*"]; hasWildcard {
+	if seenIdentity {
+		identityQ = qIdentity
+	} else if seenWC {
 		identityQ = wildcardQ
 	}
 	if bestQ < identityQ {
@@ -190,45 +303,17 @@ func NegotiateContentEncoding(acceptEncoding string) string {
 	return best
 }
 
-// parseAcceptEncoding 解析 Accept-Encoding 头值为「编码 -> q 值」映射；
-// 头为空时返回 nil，q 缺省为 1。
-func parseAcceptEncoding(acceptEncoding string) map[string]float64 {
-	if strings.TrimSpace(acceptEncoding) == "" {
-		return nil
-	}
-	qvalues := make(map[string]float64)
-	for _, part := range strings.Split(acceptEncoding, ",") {
-		coding, params := cutAcceptEncodingPart(part)
-		if coding == "" {
-			continue
-		}
-		if _, exists := qvalues[coding]; exists {
-			continue
-		}
-		qvalues[coding] = parseAcceptQ(params)
-	}
-	if len(qvalues) == 0 {
-		return nil
-	}
-	return qvalues
-}
-
-// cutAcceptEncodingPart 拆分单个条目的编码名与参数串，统一小写并去除空白。
-func cutAcceptEncodingPart(part string) (coding, params string) {
-	if idx := strings.IndexByte(part, ';'); idx >= 0 {
-		params = part[idx+1:]
-		part = part[:idx]
-	}
-	coding = strings.ToLower(strings.TrimSpace(part))
-	if coding == "x-gzip" {
-		coding = "gzip"
-	}
-	return coding, params
-}
-
 // parseAcceptQ 解析条目参数中的 q 值：缺省为 1，非法值按缺省处理，越界值收敛到 [0,1]。
 func parseAcceptQ(params string) float64 {
-	for _, param := range strings.Split(params, ";") {
+	for params != "" {
+		var param string
+		if idx := strings.IndexByte(params, ';'); idx >= 0 {
+			param = params[:idx]
+			params = params[idx+1:]
+		} else {
+			param = params
+			params = ""
+		}
 		name, value, ok := strings.Cut(param, "=")
 		if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") {
 			continue
@@ -261,8 +346,12 @@ func (w *compressResponseWriter) Write(data []byte) (int, error) {
 	if w.state == compressStateActive {
 		n, err := w.compressor.Write(data)
 		w.plainSize += n
+		if n > 0 {
+			w.hasUnflushed = true
+		}
 		w.traffic.AddOriginal(n)
 		if err != nil {
+			w.compressFailed = true
 			w.traffic.FailOriginal()
 			w.traffic.FailActual()
 			w.recordCompressFailure(compressPhaseWrite, "write response compressor", err)
@@ -272,7 +361,7 @@ func (w *compressResponseWriter) Write(data []byte) (int, error) {
 	return w.ResponseWriter.Write(data)
 }
 
-// WriteString 写出响应 body，语义同 Write。
+// WriteString 写出响应 body，语义同 Write；在压缩路径避免 []byte(data) 拷贝分配。
 func (w *compressResponseWriter) WriteString(data string) (int, error) {
 	if w.state == compressStatePending && len(data) == 0 {
 		return 0, nil
@@ -280,10 +369,19 @@ func (w *compressResponseWriter) WriteString(data string) (int, error) {
 	w.prepareCommitHeaders()
 	w.initCompressor()
 	if w.state == compressStateActive {
-		n, err := w.compressor.Write([]byte(data))
+		// gzip/zlib/brotli 的 Write 严格遵守 io.Writer 契约：只读消费输入且不保留切片引用。
+		var b []byte
+		if len(data) > 0 {
+			b = unsafe.Slice(unsafe.StringData(data), len(data))
+		}
+		n, err := w.compressor.Write(b)
 		w.plainSize += n
+		if n > 0 {
+			w.hasUnflushed = true
+		}
 		w.traffic.AddOriginal(n)
 		if err != nil {
+			w.compressFailed = true
 			w.traffic.FailOriginal()
 			w.traffic.FailActual()
 			w.recordCompressFailure(compressPhaseWrite, "write response compressor", err)
@@ -334,8 +432,10 @@ func (w *compressResponseWriter) WriteHeaderNow() {
 // 再调用底层 Flush 把压缩字节真正推送给客户端。
 func (w *compressResponseWriter) Flush() {
 	w.prepareCommitHeaders()
-	if w.compressor != nil {
+	if w.compressor != nil && w.hasUnflushed {
+		w.hasUnflushed = false
 		if err := w.compressor.Flush(); err != nil {
+			w.compressFailed = true
 			w.traffic.FailActual()
 			w.traffic.FailOriginal()
 			w.recordCompressFailure(compressPhaseFlush, "flush response compressor", err)
@@ -391,16 +491,17 @@ func (w *compressResponseWriter) initCompressor() {
 		// handler/上游已设置编码，不重复压缩
 		return
 	}
-	compressor, err := newCompressorWithLevels(w.ResponseWriter, w.encoding, w.levels)
+	compressor, pool, err := acquireCompressorWithLevels(w.ResponseWriter, w.encoding, w.levels)
 	if err != nil {
 		// 压缩器初始化失败是真正的服务端错误，始终以 Warn 记录，
 		// 不参与下游断连的降级与去重。
 		logCompressError(w.ctx, "create response compressor", w.encoding, compressPhaseInit, err)
 		return
 	}
-	header.Set("Content-Encoding", w.encoding)
+	header.Set(headerContentEncoding, w.encoding)
 	header.Del(headerContentLength)
 	w.compressor = compressor
+	w.compressorPool = pool
 	w.state = compressStateActive
 	w.traffic.SetCompressed()
 }
@@ -413,15 +514,22 @@ func (w *compressResponseWriter) close() {
 	if w.compressor == nil {
 		return
 	}
-	err := w.compressor.Close()
+	compressor := w.compressor
+	pool := w.compressorPool
 	w.compressor = nil
+	w.compressorPool = nil
 	w.state = compressStatePassthrough
+
+	err := compressor.Close()
 	if err != nil {
 		w.traffic.FailActual()
 		w.traffic.FailOriginal()
 		w.recordCompressFailure(compressPhaseClose, "close response compressor", err)
-	} else {
-		w.traffic.CompleteOriginal()
+		return
+	}
+	w.traffic.CompleteOriginal()
+	if pool != nil && !w.compressFailed {
+		releaseCompressor(pool, compressor)
 	}
 }
 
@@ -439,19 +547,76 @@ func (w *compressResponseWriter) recordCompressFailure(phase, message string, er
 // newCompressorWithLevels 按编码和请求快照创建压缩器。deflate 按
 // RFC 9110 §8.4.1.2 写 zlib 包装格式（RFC 1950），而非原始 deflate 流。
 func newCompressorWithLevels(dst io.Writer, encoding string, levels compresslevel.Settings) (compressFlusher, error) {
+	compressor, _, err := acquireCompressorWithLevels(dst, encoding, levels)
+	return compressor, err
+}
+
+func acquireCompressorWithLevels(dst io.Writer, encoding string, levels compresslevel.Settings) (compressFlusher, *sync.Pool, error) {
 	switch encoding {
 	case "br":
+		level := levels.Brotli
+		if level >= brotli.BestSpeed && level <= brotli.BestCompression {
+			pool := &brotliWriterPools[level-brotli.BestSpeed]
+			if pooled := pool.Get(); pooled != nil {
+				bw := pooled.(*brotli.Writer)
+				bw.Reset(dst)
+				return bw, pool, nil
+			}
+			return brotli.NewWriterOptions(dst, brotli.WriterOptions{
+				Quality: level,
+				LGWin:   brotliDefaultWindowSize,
+			}), pool, nil
+		}
 		return brotli.NewWriterOptions(dst, brotli.WriterOptions{
-			Quality: levels.Brotli,
+			Quality: level,
 			LGWin:   brotliDefaultWindowSize,
-		}), nil
+		}), nil, nil
 	case "gzip":
-		return gzip.NewWriterLevel(dst, levels.Gzip)
+		level := levels.Gzip
+		if level >= gzip.HuffmanOnly && level <= gzip.BestCompression {
+			pool := &gzipWriterPools[level-gzip.HuffmanOnly]
+			if pooled := pool.Get(); pooled != nil {
+				zw := pooled.(*gzip.Writer)
+				zw.Reset(dst)
+				return zw, pool, nil
+			}
+			zw, err := gzip.NewWriterLevel(dst, level)
+			return zw, pool, err
+		}
+		zw, err := gzip.NewWriterLevel(dst, level)
+		return zw, nil, err
 	case "deflate":
-		return zlib.NewWriterLevel(dst, levels.Deflate)
+		level := levels.Deflate
+		if level >= zlib.HuffmanOnly && level <= zlib.BestCompression {
+			pool := &zlibWriterPools[level-zlib.HuffmanOnly]
+			if pooled := pool.Get(); pooled != nil {
+				zw := pooled.(*zlib.Writer)
+				zw.Reset(dst)
+				return zw, pool, nil
+			}
+			zw, err := zlib.NewWriterLevel(dst, level)
+			return zw, pool, err
+		}
+		zw, err := zlib.NewWriterLevel(dst, level)
+		return zw, nil, err
 	default:
-		return nil, fmt.Errorf("unsupported content encoding: %s", encoding)
+		return nil, nil, fmt.Errorf("unsupported content encoding: %s", encoding)
 	}
+}
+
+// releaseCompressor 重置底层目标为 io.Discard 以释放对 ResponseWriter 的引用后再归还池。
+func releaseCompressor(pool *sync.Pool, compressor compressFlusher) {
+	switch c := compressor.(type) {
+	case *gzip.Writer:
+		c.Reset(io.Discard)
+	case *zlib.Writer:
+		c.Reset(io.Discard)
+	case *brotli.Writer:
+		c.Reset(io.Discard)
+	default:
+		return
+	}
+	pool.Put(compressor)
 }
 
 // weakenETagForVariant 将压缩响应上的强 ETag 弱化（RFC 9110 §8.8.3：
@@ -459,18 +624,30 @@ func newCompressorWithLevels(dst io.Writer, encoding string, levels compressleve
 // 可能跨变体错误命中）。弱化后 net/http 的 If-None-Match 弱比较仍可命中
 // 原始 ETag，静态资源 304 语义保持不变。
 func weakenETagForVariant(header http.Header) {
-	value := strings.TrimSpace(header.Get("ETag"))
+	value := strings.TrimSpace(header.Get(headerETag))
 	if value == "" || strings.HasPrefix(value, "W/") {
 		return
 	}
-	header.Set("ETag", "W/"+value)
+	header.Set(headerETag, "W/"+value)
 }
 
 // appendVaryAcceptEncoding 追加 Vary: Accept-Encoding，
 // 已存在的 Vary 值（包括逗号合并形式）会被合并去重。
 func appendVaryAcceptEncoding(header http.Header) {
 	for _, value := range header.Values(headerVary) {
-		for _, item := range strings.Split(value, ",") {
+		if strings.EqualFold(value, headerAcceptEncoding) {
+			return
+		}
+		rem := value
+		for rem != "" {
+			var item string
+			if idx := strings.IndexByte(rem, ','); idx >= 0 {
+				item = rem[:idx]
+				rem = rem[idx+1:]
+			} else {
+				item = rem
+				rem = ""
+			}
 			if strings.EqualFold(strings.TrimSpace(item), headerAcceptEncoding) {
 				return
 			}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1991,4 +1992,976 @@ func normalizeCodexTools(reqBody map[string]any) bool {
 	}
 
 	return modified
+}
+
+type codexOAuthRawFastPathInput struct {
+	Body                     []byte
+	BodyValidated            bool
+	PreParsedTopFields       []codexRawTopField
+	Patches                  []openAIRequestPatch
+	TransformOpts            codexOAuthTransformOptions
+	Account                  *Account
+	IdentitySource           *Account
+	APIKeyID                 int64
+	ClientSessionID          string
+	FingerprintIDs           *codexFingerprintIDs
+	DeletePreviousResponseID bool
+	StripReasoningContent    bool
+}
+
+type codexOAuthRawFastPathOutput struct {
+	Handled              bool
+	Body                 []byte
+	Result               codexTransformResult
+	ClientPromptCacheKey string
+	FinalPromptCacheKey  string
+	Model                string
+	ReasoningEffort      string
+	ReasoningEffortTop   string
+	HasInstructions      bool
+	InstructionsRaw      string
+	InstructionsEmpty    bool
+	HasPreviousResponse  bool
+	OrphanCleanupDone    bool
+}
+
+type codexRawTopField struct {
+	key     string
+	rawVal  []byte
+	deleted bool
+}
+
+type codexRawInputItem struct {
+	rawStart              int
+	rawEnd                int
+	patchedRaw            []byte
+	omitStart             int
+	omitEnd               int
+	dropped               bool
+	isObj                 bool
+	typ                   string
+	id                    string
+	hasID                 bool
+	idIsString            bool
+	callID                string
+	hasCallID             bool
+	callIDIsString        bool
+	name                  string
+	nameIsString          bool
+	hasSummary            bool
+	summaryIsNull         bool
+	hasNonEmptyContentArr bool
+	postCallID            string
+	postID                string
+}
+
+// applyCodexOAuthTransformRawFastPath executes the standard Codex OAuth
+// request transform, client/account/fingerprint metadata updates, and orphan
+// tool-output cleanup directly over raw JSON slices so untouched multi-MB
+// input items are copied verbatim without full map unmarshal/remarshal.
+// Any unusual shape or edge case returns Handled=false with zero side effects
+// so Forward cleanly falls back to the full map-based path.
+func applyCodexOAuthTransformRawFastPath(in codexOAuthRawFastPathInput) (codexOAuthRawFastPathOutput, error) {
+	var out codexOAuthRawFastPathOutput
+	body := in.Body
+	if len(body) == 0 || in.TransformOpts.IsCompact || in.TransformOpts.SkipDefaultInstructions || in.TransformOpts.PreserveToolCallIDs {
+		return out, nil
+	}
+	if !in.BodyValidated && !gjson.ValidBytes(body) {
+		return out, nil
+	}
+
+	// Only accept the standard pre-543 scalar patches; anything else falls back.
+	for _, p := range in.Patches {
+		if p.delete {
+			return out, nil
+		}
+		switch p.path {
+		case "model", "instructions", "reasoning.effort":
+			if _, ok := p.value.(string); !ok {
+				return out, nil
+			}
+		default:
+			return out, nil
+		}
+	}
+
+	var fields []codexRawTopField
+	var indexByKey map[string]int
+	if len(in.PreParsedTopFields) > 0 {
+		fields = make([]codexRawTopField, len(in.PreParsedTopFields), len(in.PreParsedTopFields)+4)
+		copy(fields, in.PreParsedTopFields)
+		indexByKey = make(map[string]int, len(fields)+4)
+		for i := range fields {
+			indexByKey[fields[i].key] = i
+		}
+	} else {
+		fields = make([]codexRawTopField, 0, 20)
+		indexByKey = make(map[string]int, 20)
+		duplicateTopKey := false
+		swarOK := walkOpenAIJSONObjectFieldsSWAR(body, func(key string, valStart, valEnd int) bool {
+			if _, exists := indexByKey[key]; exists {
+				duplicateTopKey = true
+				return false
+			}
+			indexByKey[key] = len(fields)
+			fields = append(fields, codexRawTopField{
+				key:    key,
+				rawVal: body[valStart:valEnd],
+			})
+			return true
+		})
+		if !swarOK || duplicateTopKey {
+			return out, nil
+		}
+	}
+
+	getField := func(key string) ([]byte, bool) {
+		idx, ok := indexByKey[key]
+		if !ok || fields[idx].deleted {
+			return nil, false
+		}
+		return fields[idx].rawVal, true
+	}
+	setField := func(key string, rawVal []byte) {
+		if idx, ok := indexByKey[key]; ok {
+			fields[idx].rawVal = rawVal
+			fields[idx].deleted = false
+			return
+		}
+		indexByKey[key] = len(fields)
+		fields = append(fields, codexRawTopField{key: key, rawVal: rawVal})
+	}
+	deleteField := func(key string) bool {
+		idx, ok := indexByKey[key]
+		if !ok || fields[idx].deleted {
+			return false
+		}
+		fields[idx].deleted = true
+		return true
+	}
+
+	// Reject legacy/rare top-level fields cleanly before doing any work.
+	for _, legacyKey := range []string{"prompt", "commands", "functions", "function_call"} {
+		if _, exists := getField(legacyKey); exists {
+			return out, nil
+		}
+	}
+	if typeRaw, exists := getField("type"); exists {
+		if s, ok := decodeOpenAIJSONStringSpan(typeRaw); ok && strings.EqualFold(strings.TrimSpace(s), "session.update") {
+			return out, nil
+		}
+	}
+
+	// Apply pre-543 patches (model, instructions, reasoning.effort) in memory.
+	for _, p := range in.Patches {
+		strVal := p.value.(string)
+		switch p.path {
+		case "model", "instructions":
+			encoded, err := marshalOpenAIUpstreamJSON(strVal)
+			if err != nil {
+				return out, nil
+			}
+			setField(p.path, encoded)
+		case "reasoning.effort":
+			reasoningRaw, exists := getField("reasoning")
+			if !exists || len(reasoningRaw) == 0 || reasoningRaw[0] != '{' {
+				return out, nil
+			}
+			updated, err := sjson.SetBytes(reasoningRaw, "effort", strVal)
+			if err != nil {
+				return out, nil
+			}
+			setField("reasoning", updated)
+		}
+	}
+
+	// Model check & spark fallback.
+	modelStr := ""
+	if modelRaw, exists := getField("model"); exists {
+		if s, ok := decodeOpenAIJSONStringSpan(modelRaw); ok {
+			modelStr = s
+		}
+	}
+	normalizedModel := strings.TrimSpace(modelStr)
+	if isCodexSparkModel(normalizedModel) {
+		return out, nil
+	}
+
+	// Validate top-level tools: fall back if legacy ChatCompletions function tool
+	// needs flattening or if any tool uses the reserved "python" name.
+	topToolsHasAny := false
+	topToolsHasWebSearch := false
+	if toolsRaw, exists := getField("tools"); exists && len(toolsRaw) > 0 && toolsRaw[0] == '[' {
+		toolsRes := gjson.Result{Type: gjson.JSON, Raw: openAIWSPayloadStringView(toolsRaw)}
+		needsFallback := false
+		var checkTools func(gjson.Result)
+		checkTools = func(arr gjson.Result) {
+			if !arr.IsArray() {
+				return
+			}
+			arr.ForEach(func(_, item gjson.Result) bool {
+				topToolsHasAny = true
+				if !item.IsObject() {
+					return true
+				}
+				tType := strings.TrimSpace(item.Get("type").String())
+				if isOpenAIWebSearchToolType(tType) {
+					topToolsHasWebSearch = true
+				}
+				lowerType := strings.ToLower(tType)
+				if lowerType == "function" {
+					nameVal := item.Get("name")
+					if nameVal.Type != gjson.String || strings.TrimSpace(nameVal.Str) == "" {
+						needsFallback = true
+						return false
+					}
+					if strings.EqualFold(strings.TrimSpace(nameVal.Str), codexReservedPythonToolName) {
+						needsFallback = true
+						return false
+					}
+					if fn := item.Get("function"); fn.IsObject() {
+						if fnName := fn.Get("name"); fnName.Type == gjson.String && strings.EqualFold(strings.TrimSpace(fnName.Str), codexReservedPythonToolName) {
+							needsFallback = true
+							return false
+						}
+					}
+				} else if lowerType == "namespace" {
+					checkTools(item.Get("tools"))
+					if needsFallback {
+						return false
+					}
+				}
+				return true
+			})
+		}
+		checkTools(toolsRes)
+		if needsFallback {
+			return out, nil
+		}
+	}
+
+	// Validate tool_choice: strings and null/absent are no-ops for normalizeCodexToolChoice.
+	hasToolChoiceSignal := false
+	if tcRaw, exists := getField("tool_choice"); exists && len(tcRaw) > 0 && !bytes.Equal(tcRaw, []byte("null")) {
+		switch tcRaw[0] {
+		case '"':
+			if s, ok := decodeOpenAIJSONStringSpan(tcRaw); ok && strings.TrimSpace(s) != "" {
+				hasToolChoiceSignal = true
+			}
+		case '{':
+			tcRes := parseRawJSONView(tcRaw)
+			if gjsonObjectHasMembers(tcRes) {
+				hasToolChoiceSignal = true
+			}
+			choiceType := strings.TrimSpace(tcRes.Get("type").String())
+			if choiceType != "" && choiceType != "allowed_tools" {
+				return out, nil
+			}
+			if strings.EqualFold(choiceType, "allowed_tools") {
+				if containsASCIIFold(tcRaw, []byte(codexReservedPythonToolName)) {
+					return out, nil
+				}
+			}
+		}
+	}
+
+	hasPrevRespID := false
+	if prevRaw, exists := getField("previous_response_id"); exists {
+		if s, ok := decodeOpenAIJSONStringSpan(prevRaw); ok && strings.TrimSpace(s) != "" {
+			hasPrevRespID = true
+		}
+	}
+
+	needsToolContinuation := hasPrevRespID || topToolsHasAny || hasToolChoiceSignal
+
+	// Inspect input array in a single SWAR pass.
+	inputRaw, hasInput := getField("input")
+	var items []codexRawInputItem
+	hasWebSearchCall := false
+	additionalToolsHasWebSearch := false
+	if hasInput {
+		if len(inputRaw) == 0 || inputRaw[0] != '[' {
+			// String or non-array input: fall back to full map transform.
+			return out, nil
+		}
+		items = make([]codexRawInputItem, 0, 64)
+		fallback := false
+		arrayOK := walkOpenAIJSONArrayItemsSWAR(inputRaw, func(itemStart, itemEnd int) bool {
+			itemBytes := inputRaw[itemStart:itemEnd]
+			if len(itemBytes) == 0 || itemBytes[0] != '{' {
+				items = append(items, codexRawInputItem{
+					rawStart: itemStart,
+					rawEnd:   itemEnd,
+				})
+				return true
+			}
+			rec := codexRawInputItem{
+				rawStart: itemStart,
+				rawEnd:   itemEnd,
+				isObj:    true,
+			}
+			var seenKeys [16]string
+			seenKeyCount := 0
+			var extraKeys map[string]struct{}
+			var roleStr string
+			var contentStart, contentEnd int
+			var hasContent bool
+			var toolsStart, toolsEnd int
+			var hasItemTools bool
+
+			var idKeyStart, idValEnd int
+			var idMemberIdx int
+			objOK := walkOpenAIJSONObjectFieldsSWAR(itemBytes, func(key string, valStart, valEnd int) bool {
+				memberIdx := seenKeyCount
+				// Track duplicate keys without heap allocation for typical small items.
+				if seenKeyCount < len(seenKeys) {
+					for j := 0; j < seenKeyCount; j++ {
+						if seenKeys[j] == key {
+							fallback = true
+							return false
+						}
+					}
+					seenKeys[seenKeyCount] = key
+					seenKeyCount++
+				} else {
+					if extraKeys == nil {
+						extraKeys = make(map[string]struct{}, 24)
+						for j := 0; j < len(seenKeys); j++ {
+							extraKeys[seenKeys[j]] = struct{}{}
+						}
+					}
+					if _, dup := extraKeys[key]; dup {
+						fallback = true
+						return false
+					}
+					extraKeys[key] = struct{}{}
+					seenKeyCount++
+				}
+
+				valBytes := itemBytes[valStart:valEnd]
+				switch key {
+				case "type":
+					if s, ok := decodeOpenAIJSONStringSpan(valBytes); ok {
+						rec.typ = s
+					}
+				case "role":
+					if s, ok := decodeOpenAIJSONStringSpan(valBytes); ok {
+						roleStr = s
+					}
+				case "id":
+					rec.hasID = true
+					idMemberIdx = memberIdx
+					idValEnd = valEnd
+					// Locate the opening '"' of `"id"` by scanning back past ':' and key.
+					colon := valStart - 1
+					for colon >= 0 && itemBytes[colon] != ':' {
+						colon--
+					}
+					kEnd := colon - 1
+					for kEnd >= 0 && itemBytes[kEnd] != '"' {
+						kEnd--
+					}
+					idKeyStart = kEnd - 3 // `"id"` is 4 bytes, unescaped
+					if s, ok := decodeOpenAIJSONStringSpan(valBytes); ok {
+						rec.id = s
+						rec.idIsString = true
+					}
+				case "call_id":
+					rec.hasCallID = true
+					if s, ok := decodeOpenAIJSONStringSpan(valBytes); ok {
+						rec.callID = s
+						rec.callIDIsString = true
+					}
+				case "name":
+					if s, ok := decodeOpenAIJSONStringSpan(valBytes); ok {
+						rec.name = s
+						rec.nameIsString = true
+					}
+				case "summary":
+					rec.hasSummary = true
+					rec.summaryIsNull = bytes.Equal(valBytes, []byte("null"))
+				case "content":
+					hasContent = true
+					contentStart = valStart
+					contentEnd = valEnd
+				case "tools":
+					hasItemTools = true
+					toolsStart = valStart
+					toolsEnd = valEnd
+				case "internal_chat_message_metadata_passthrough":
+					fallback = true
+					return false
+				}
+				return true
+			})
+			if !objOK || fallback {
+				fallback = true
+				return false
+			}
+			// Pre-compute direct byte range to strip `"id"` without sjson allocation
+			// when a reasoning item only needs its id removed.
+			if rec.typ == "reasoning" && rec.hasID && seenKeyCount > 1 && idKeyStart > 0 && idKeyStart+4 <= len(itemBytes) &&
+				string(itemBytes[idKeyStart:idKeyStart+4]) == `"id"` {
+				if idMemberIdx > 0 {
+					// Delete preceding comma through end of id value.
+					comma := idKeyStart - 1
+					for comma >= 0 && (itemBytes[comma] == ' ' || itemBytes[comma] == '\t' || itemBytes[comma] == '\n' || itemBytes[comma] == '\r') {
+						comma--
+					}
+					if comma >= 0 && itemBytes[comma] == ',' {
+						rec.omitStart = comma
+						rec.omitEnd = idValEnd
+					}
+				} else {
+					// First field: delete from key start through trailing comma.
+					comma := skipOpenAIJSONSpace(itemBytes, idValEnd)
+					if comma < len(itemBytes) && itemBytes[comma] == ',' {
+						rec.omitStart = idKeyStart
+						rec.omitEnd = comma + 1
+					}
+				}
+			}
+			if rec.typ == "reasoning" && hasContent && contentEnd > contentStart && itemBytes[contentStart] == '[' {
+				inner := skipOpenAIJSONSpace(itemBytes[contentStart:contentEnd], 1)
+				if inner < contentEnd-contentStart && itemBytes[contentStart+inner] != ']' {
+					rec.hasNonEmptyContentArr = true
+				}
+			}
+
+			// Fallback checks for rare item shapes handled by map transform.
+			if roleStr == "system" || strings.TrimSpace(roleStr) == "tool" {
+				fallback = true
+				return false
+			}
+			trimmedType := strings.TrimSpace(rec.typ)
+			if strings.EqualFold(trimmedType, "function_call") && strings.EqualFold(strings.TrimSpace(rec.name), codexReservedPythonToolName) {
+				fallback = true
+				return false
+			}
+			if codexInputItemRequiresName(rec.typ) && strings.TrimSpace(rec.name) == "" {
+				fallback = true
+				return false
+			}
+			if rec.typ == "item_reference" {
+				needsToolContinuation = true
+				if rec.idIsString && strings.HasPrefix(strings.TrimSpace(rec.id), "call_") {
+					fallback = true
+					return false
+				}
+			}
+			if isCodexToolCallItemType(rec.typ) {
+				needsToolContinuation = true
+			}
+			if rec.typ == "additional_tools" {
+				if rec.idIsString && normalizeCodexAdditionalToolsID(rec.id) != rec.id {
+					fallback = true
+					return false
+				}
+			}
+			if strings.EqualFold(trimmedType, "additional_tools") || strings.EqualFold(trimmedType, "tool_search_output") {
+				if hasItemTools {
+					itemToolsRaw := itemBytes[toolsStart:toolsEnd]
+					if containsASCIIFold(itemToolsRaw, []byte(codexReservedPythonToolName)) {
+						fallback = true
+						return false
+					}
+					if trimmedType == openAIAdditionalToolsItemType && bytes.Contains(itemToolsRaw, []byte("web_search")) {
+						itemToolsRes := gjson.Result{Type: gjson.JSON, Raw: openAIWSPayloadStringView(itemToolsRaw)}
+						if gjsonToolsContainWebSearch(itemToolsRes) {
+							additionalToolsHasWebSearch = true
+						}
+					}
+				}
+			}
+			if trimmedType == openAIWebSearchCallItemType {
+				hasWebSearchCall = true
+			}
+			if trimmedType == "message" && hasContent && contentEnd > contentStart && itemBytes[contentStart] == '[' {
+				contentBytes := itemBytes[contentStart:contentEnd]
+				contentOK := walkOpenAIJSONArrayItemsSWAR(contentBytes, func(pStart, pEnd int) bool {
+					partBytes := contentBytes[pStart:pEnd]
+					if len(partBytes) == 0 || partBytes[0] != '{' {
+						return true
+					}
+					partOK := walkOpenAIJSONObjectFieldsSWAR(partBytes, func(pk string, pvStart, pvEnd int) bool {
+						if pk == "text" && (pvStart >= pvEnd || partBytes[pvStart] != '"') {
+							fallback = true
+							return false
+						}
+						return true
+					})
+					if !partOK || fallback {
+						fallback = true
+						return false
+					}
+					return true
+				})
+				if !contentOK || fallback {
+					fallback = true
+					return false
+				}
+			}
+
+			items = append(items, rec)
+			return true
+		})
+		if !arrayOK || fallback {
+			return out, nil
+		}
+	}
+
+	// If history replays web_search_call without a declared web_search tool,
+	// fall back to the map transform to inject it.
+	if hasWebSearchCall && !topToolsHasWebSearch && !additionalToolsHasWebSearch {
+		return out, nil
+	}
+
+	// =========================================================================
+	// COMMITTED: All fallback checks passed! From here on we apply the exact
+	// Codex OAuth transform, metadata updates, and orphan cleanup in-place.
+	// =========================================================================
+
+	result := codexTransformResult{}
+	if normalizedModel != "" {
+		if modelStr != normalizedModel {
+			encoded, err := marshalOpenAIUpstreamJSON(normalizedModel)
+			if err != nil {
+				return out, err
+			}
+			setField("model", encoded)
+			result.Modified = true
+		}
+		result.NormalizedModel = normalizedModel
+	}
+
+	// store=false, stream=true
+	if storeRaw, exists := getField("store"); !exists || !bytes.Equal(storeRaw, []byte("false")) {
+		setField("store", []byte("false"))
+		result.Modified = true
+	}
+	if streamRaw, exists := getField("stream"); !exists || !bytes.Equal(streamRaw, []byte("true")) {
+		setField("stream", []byte("true"))
+		result.Modified = true
+	}
+
+	// Strip unsupported ChatGPT internal Codex fields.
+	for _, key := range openAICodexOAuthUnsupportedFields {
+		if deleteField(key) {
+			result.Modified = true
+		}
+	}
+
+	// ensureCodexReasoningInclude
+	if reasoningRaw, exists := getField("reasoning"); exists && len(reasoningRaw) > 0 && reasoningRaw[0] == '{' {
+		innerPos := skipOpenAIJSONSpace(reasoningRaw, 1)
+		if innerPos < len(reasoningRaw) && reasoningRaw[innerPos] != '}' {
+			const encrypted = "reasoning.encrypted_content"
+			incRaw, hasInc := getField("include")
+			if !hasInc || bytes.Equal(incRaw, []byte("null")) {
+				setField("include", []byte(`["reasoning.encrypted_content"]`))
+				result.Modified = true
+			} else if len(incRaw) > 0 && incRaw[0] == '[' && !bytes.Equal(bytes.TrimSpace(incRaw), []byte(`["reasoning.encrypted_content"]`)) {
+				var incSlice []any
+				if err := decodeOpenAIJSONUseNumber(incRaw, &incSlice); err == nil {
+					found := false
+					for _, v := range incSlice {
+						if s, ok := v.(string); ok && s == encrypted {
+							found = true
+							break
+						}
+					}
+					if !found {
+						incSlice = append(incSlice, encrypted)
+						if encoded, err := marshalOpenAIUpstreamJSON(incSlice); err == nil {
+							setField("include", encoded)
+							result.Modified = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if pckRaw, exists := getField("prompt_cache_key"); exists {
+		if s, ok := decodeOpenAIJSONStringSpan(pckRaw); ok {
+			result.PromptCacheKey = strings.TrimSpace(s)
+		}
+	}
+
+	// applyInstructions
+	instructionsRaw, hasInstructions := getField("instructions")
+	instructionsEmpty := true
+	if hasInstructions {
+		if s, ok := decodeOpenAIJSONStringSpan(instructionsRaw); ok && strings.TrimSpace(s) != "" {
+			instructionsEmpty = false
+		}
+	}
+	if instructionsEmpty {
+		encoded, err := marshalOpenAIUpstreamJSON(defaultCodexSynthInstructions(normalizedModel))
+		if err != nil {
+			return out, err
+		}
+		setField("instructions", encoded)
+		instructionsRaw = encoded
+		hasInstructions = true
+		instructionsEmpty = false
+		result.Modified = true
+	}
+
+	// Apply filterCodexInputWithOptions per item, patching ONLY items that change.
+	if hasInput {
+		result.Modified = true
+		for i := range items {
+			it := &items[i]
+			if !it.isObj {
+				continue
+			}
+			itemRaw := inputRaw[it.rawStart:it.rawEnd]
+			if it.typ == "reasoning" {
+				needDelID := it.hasID
+				needDelCallID := it.hasCallID
+				needSummary := !it.hasSummary || it.summaryIsNull
+				needDelContent := in.StripReasoningContent && it.hasNonEmptyContentArr
+				if needDelID && !needDelCallID && !needSummary && !needDelContent && it.omitEnd > it.omitStart {
+					// Zero-alloc direct splice during final assembly.
+					continue
+				}
+				it.omitStart, it.omitEnd = 0, 0
+				if needDelID || needDelCallID || needSummary || needDelContent {
+					cur := itemRaw
+					var err error
+					if needDelID {
+						cur, err = sjson.DeleteBytes(cur, "id")
+						if err != nil {
+							return out, err
+						}
+					}
+					if needDelCallID {
+						cur, err = sjson.DeleteBytes(cur, "call_id")
+						if err != nil {
+							return out, err
+						}
+					}
+					if needDelContent {
+						cur, err = sjson.DeleteBytes(cur, "content")
+						if err != nil {
+							return out, err
+						}
+					}
+					if needSummary {
+						cur, err = sjson.SetRawBytes(cur, "summary", []byte("[]"))
+						if err != nil {
+							return out, err
+						}
+					}
+					it.patchedRaw = cur
+				}
+				continue
+			}
+
+			if it.typ == "item_reference" {
+				if !needsToolContinuation {
+					it.dropped = true
+					continue
+				}
+				it.postID = it.id
+				continue
+			}
+
+			it.postCallID = it.callID
+			it.postID = it.id
+			setCallID := false
+			delCallID := false
+			delID := false
+
+			if isCodexToolCallItemType(it.typ) {
+				isExternalMsg := strings.EqualFold(strings.TrimSpace(it.typ), "function_call_output") &&
+					(!it.hasCallID || (it.callIDIsString && strings.TrimSpace(it.callID) == "")) &&
+					it.nameIsString && strings.TrimSpace(it.name) != ""
+				if !isExternalMsg {
+					callID := ""
+					if it.callIDIsString {
+						callID = it.callID
+					}
+					if !it.callIDIsString || strings.TrimSpace(callID) == "" {
+						if it.idIsString && strings.TrimSpace(it.id) != "" {
+							callID = it.id
+							setCallID = true
+						}
+					}
+					if callID != "" {
+						fixed := normalizeCodexCallIDForItemType(it.typ, callID)
+						if fixed != callID {
+							callID = fixed
+							setCallID = true
+						}
+					}
+					it.postCallID = callID
+				}
+			} else if it.hasCallID {
+				delCallID = true
+				it.postCallID = ""
+			}
+
+			if it.typ != "additional_tools" {
+				if !needsToolContinuation {
+					if it.hasID {
+						delID = true
+						it.postID = ""
+					}
+				} else if it.idIsString && shouldStripOpenAIResponsesInputItemID(it.typ, it.id) {
+					delID = true
+					it.postID = ""
+				}
+			}
+
+			if setCallID || delCallID || delID {
+				cur := itemRaw
+				var err error
+				if setCallID {
+					cur, err = sjson.SetBytes(cur, "call_id", it.postCallID)
+					if err != nil {
+						return out, err
+					}
+				}
+				if delCallID {
+					cur, err = sjson.DeleteBytes(cur, "call_id")
+					if err != nil {
+						return out, err
+					}
+				}
+				if delID {
+					cur, err = sjson.DeleteBytes(cur, "id")
+					if err != nil {
+						return out, err
+					}
+				}
+				it.patchedRaw = cur
+			}
+		}
+	}
+
+	// Delete previous_response_id for HTTP OAuth (same as Forward line 695).
+	if in.DeletePreviousResponseID {
+		deleteField("previous_response_id")
+		hasPrevRespID = false
+	}
+
+	// Orphan tool output cleanup (same as Forward line 742).
+	if hasInput && !hasPrevRespID && len(items) > 0 {
+		var toolCallIDs map[string]struct{}
+		var referenceIDs map[string]struct{}
+		hasAnyToolOutput := false
+		for i := range items {
+			it := &items[i]
+			if it.dropped || !it.isObj {
+				continue
+			}
+			trimmedType := strings.TrimSpace(it.typ)
+			if trimmedType == "item_reference" {
+				if id := strings.TrimSpace(it.postID); id != "" {
+					if referenceIDs == nil {
+						referenceIDs = make(map[string]struct{})
+					}
+					referenceIDs[id] = struct{}{}
+				}
+				continue
+			}
+			if isCodexToolCallOutputItemType(trimmedType) {
+				hasAnyToolOutput = true
+				continue
+			}
+			if !isCodexToolCallContextItemType(trimmedType) {
+				continue
+			}
+			id := strings.TrimSpace(it.postCallID)
+			if id == "" {
+				id = strings.TrimSpace(it.postID)
+			}
+			if id != "" {
+				if toolCallIDs == nil {
+					toolCallIDs = make(map[string]struct{}, 16)
+				}
+				toolCallIDs[id] = struct{}{}
+			}
+		}
+		if hasAnyToolOutput {
+			for i := range items {
+				it := &items[i]
+				if it.dropped || !it.isObj {
+					continue
+				}
+				if !isCodexToolCallOutputItemType(strings.TrimSpace(it.typ)) {
+					continue
+				}
+				callID := strings.TrimSpace(it.postCallID)
+				if isStandaloneNamedFunctionCallOutput(it.typ, callID, it.name) {
+					continue
+				}
+				_, hasCall := toolCallIDs[callID]
+				_, hasRef := referenceIDs[callID]
+				if callID != "" && (hasCall || hasRef) {
+					continue
+				}
+				it.dropped = true
+			}
+		}
+	}
+	out.OrphanCleanupDone = true
+
+	// Apply client_metadata, account identity, and fingerprint convergence using
+	// the exact existing map helpers on a tiny 2-key map.
+	metaMap := make(map[string]any, 2)
+	if cmRaw, exists := getField("client_metadata"); exists {
+		var cmVal any
+		if err := decodeOpenAIJSONUseNumber(cmRaw, &cmVal); err == nil {
+			metaMap["client_metadata"] = cmVal
+		}
+	}
+	if pckRaw, exists := getField("prompt_cache_key"); exists {
+		var pckVal any
+		if err := decodeOpenAIJSONUseNumber(pckRaw, &pckVal); err == nil {
+			metaMap["prompt_cache_key"] = pckVal
+		}
+	}
+	metaChanged := false
+	if applyCodexClientMetadata(metaMap, in.Account) {
+		metaChanged = true
+	}
+	if currentClientPCK, ok := metaMap["prompt_cache_key"].(string); ok {
+		out.ClientPromptCacheKey = currentClientPCK
+	}
+	if applyCodexAccountIdentityClientMetadataMap(metaMap, in.IdentitySource, in.APIKeyID, in.ClientSessionID) {
+		metaChanged = true
+	}
+	if in.FingerprintIDs != nil {
+		if applyCodexFingerprintClientMetadata(metaMap, in.FingerprintIDs) {
+			metaChanged = true
+		}
+	}
+	if finalPCK, ok := metaMap["prompt_cache_key"].(string); ok {
+		out.FinalPromptCacheKey = finalPCK
+	}
+	if metaChanged {
+		if cmVal, exists := metaMap["client_metadata"]; exists {
+			encoded, err := marshalOpenAIUpstreamJSON(cmVal)
+			if err != nil {
+				return out, err
+			}
+			setField("client_metadata", encoded)
+		}
+		if pckVal, exists := metaMap["prompt_cache_key"]; exists {
+			encoded, err := marshalOpenAIUpstreamJSON(pckVal)
+			if err != nil {
+				return out, err
+			}
+			setField("prompt_cache_key", encoded)
+		}
+	}
+
+	// Single pre-sized serialization of the entire request body, copying all
+	// untouched multi-MB input item slices verbatim.
+	totalSize := 2 // '{' + '}'
+	firstTop := true
+	for i := range fields {
+		f := &fields[i]
+		if f.deleted {
+			continue
+		}
+		if !firstTop {
+			totalSize++ // ','
+		}
+		firstTop = false
+		totalSize += len(f.key) + 3 // '"' + key + '":'
+		if f.key == "input" && hasInput {
+			totalSize += 2 // '[' + ']'
+			firstItem := true
+			for j := range items {
+				it := &items[j]
+				if it.dropped {
+					continue
+				}
+				if !firstItem {
+					totalSize++
+				}
+				firstItem = false
+				if it.patchedRaw != nil {
+					totalSize += len(it.patchedRaw)
+				} else if it.omitEnd > it.omitStart {
+					totalSize += (it.rawEnd - it.rawStart) - (it.omitEnd - it.omitStart)
+				} else {
+					totalSize += it.rawEnd - it.rawStart
+				}
+			}
+		} else {
+			totalSize += len(f.rawVal)
+		}
+	}
+
+	assembled := make([]byte, 0, totalSize)
+	assembled = append(assembled, '{')
+	firstTop = true
+	for i := range fields {
+		f := &fields[i]
+		if f.deleted {
+			continue
+		}
+		if !firstTop {
+			assembled = append(assembled, ',')
+		}
+		firstTop = false
+		assembled = append(assembled, '"')
+		assembled = append(assembled, f.key...)
+		assembled = append(assembled, '"', ':')
+		if f.key == "input" && hasInput {
+			assembled = append(assembled, '[')
+			firstItem := true
+			for j := range items {
+				it := &items[j]
+				if it.dropped {
+					continue
+				}
+				if !firstItem {
+					assembled = append(assembled, ',')
+				}
+				firstItem = false
+				if it.patchedRaw != nil {
+					assembled = append(assembled, it.patchedRaw...)
+				} else if it.omitEnd > it.omitStart {
+					raw := inputRaw[it.rawStart:it.rawEnd]
+					assembled = append(assembled, raw[:it.omitStart]...)
+					assembled = append(assembled, raw[it.omitEnd:]...)
+				} else {
+					assembled = append(assembled, inputRaw[it.rawStart:it.rawEnd]...)
+				}
+			}
+			assembled = append(assembled, ']')
+		} else {
+			assembled = append(assembled, f.rawVal...)
+		}
+	}
+	assembled = append(assembled, '}')
+
+	// Populate lightweight post-transform view fields so Forward does not need to
+	// re-scan the multi-MB serialized body.
+	out.Handled = true
+	out.Body = assembled
+	out.Result = result
+	out.Model = strings.Clone(normalizedModel)
+	if reasoningRaw, exists := getField("reasoning"); exists {
+		if effort := parseRawJSONView(reasoningRaw).Get("effort"); effort.Exists() {
+			out.ReasoningEffort = strings.Clone(strings.TrimSpace(effort.String()))
+		}
+	}
+	if reTopRaw, exists := getField("reasoning_effort"); exists {
+		out.ReasoningEffortTop = strings.Clone(strings.TrimSpace(parseRawJSONView(reTopRaw).String()))
+	}
+	out.HasInstructions = hasInstructions
+	if hasInstructions {
+		out.InstructionsRaw = string(instructionsRaw)
+	}
+	out.InstructionsEmpty = instructionsEmpty
+	_, out.HasPreviousResponse = getField("previous_response_id")
+	return out, nil
 }

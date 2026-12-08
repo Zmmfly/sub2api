@@ -107,6 +107,42 @@ func isOpenAIRequestBodyJSONValidated(c *gin.Context) bool {
 	return ok && validated
 }
 
+// IsExplicitImageGenerationIntentFromResults evaluates explicit image
+// generation intent from pre-parsed top-level tools and tool_choice values,
+// avoiding a duplicate root scan of large request bodies.
+func IsExplicitImageGenerationIntentFromResults(endpoint, requestedModel string, tools, toolChoice gjson.Result) bool {
+	if IsImageGenerationEndpoint(endpoint) || isOpenAIImageGenerationModel(requestedModel) {
+		return true
+	}
+	if openAIJSONToolsContainNativeImageGeneration(tools) {
+		return true
+	}
+	return openAIJSONToolChoiceSelectsExplicitImageGeneration(toolChoice)
+}
+
+func openAIRequestViewImageGenerationToolNeedsNormalization(tools gjson.Result) bool {
+	if !tools.IsArray() {
+		return false
+	}
+	needsNormalization := false
+	tools.ForEach(func(_, item gjson.Result) bool {
+		if openAIJSONString(item.Get("type")) != "image_generation" {
+			return true
+		}
+		if item.Get("format").Exists() || item.Get("compression").Exists() {
+			needsNormalization = true
+			return false
+		}
+		imageModel := strings.ToLower(strings.TrimSpace(item.Get("model").String()))
+		if strings.HasPrefix(imageModel, "gpt-image-2") && item.Get("input_fidelity").Exists() {
+			needsNormalization = true
+			return false
+		}
+		return true
+	})
+	return needsNormalization
+}
+
 // Codex 0.149.0 needs a single advertised effort to directly select a visible
 // non-reasoning model. Treat that catalog-only "none" value as omission for
 // compatible upstreams, while preserving official OpenAI request semantics.
@@ -1209,6 +1245,7 @@ func deriveOpenAIReasoningEffortFromModelCandidates(models []string) string {
 
 type openAIRequestView struct {
 	body                    []byte
+	IsObject                bool
 	Model                   string
 	Stream                  bool
 	PromptCacheKey          string
@@ -1217,6 +1254,7 @@ type openAIRequestView struct {
 	ServiceTier             string
 	ReasoningEffort         string
 	ReasoningEffortTop      string
+	HasReasoningMode        bool
 	MetadataUserID          string
 	HasInstructions         bool
 	InstructionsEmpty       bool
@@ -1232,7 +1270,14 @@ type openAIRequestView struct {
 	HasPromptCacheRetention bool
 	HasSafetyIdentifier     bool
 	HasPromptCacheOptions   bool
+	HasLegacyIngressFields  bool
 	Input                   gjson.Result
+	InputStart              int
+	InputEnd                int
+	Tools                   gjson.Result
+	ToolChoice              gjson.Result
+	topFields               []codexRawTopField
+	topFieldsClean          bool
 	patches                 []openAIRequestPatch
 	patchesDisabled         bool
 }
@@ -1241,6 +1286,347 @@ type openAIRequestPatch struct {
 	path   string
 	delete bool
 	value  any
+}
+
+func skipOpenAIJSONSpace(data []byte, pos int) int {
+	for pos < len(data) {
+		switch data[pos] {
+		case ' ', '\t', '\n', '\r':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func skipOpenAIJSONStringSWAR(data []byte, pos int) (int, bool) {
+	if pos >= len(data) || data[pos] != '"' {
+		return 0, false
+	}
+	pos++
+	for {
+		pos += openAIResponsesJSONPlainStringRun(data[pos:])
+		if pos >= len(data) {
+			return 0, false
+		}
+		switch data[pos] {
+		case '"':
+			return pos + 1, true
+		case '\\':
+			pos += 2
+			if pos > len(data) {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+	}
+}
+
+func skipOpenAIJSONValueSWAR(data []byte, pos int) (int, bool) {
+	pos = skipOpenAIJSONSpace(data, pos)
+	if pos >= len(data) {
+		return 0, false
+	}
+	switch data[pos] {
+	case '"':
+		return skipOpenAIJSONStringSWAR(data, pos)
+	case '{', '[':
+		depth := 1
+		pos++
+		for pos < len(data) {
+			b := data[pos]
+			if b == '"' {
+				next, ok := skipOpenAIJSONStringSWAR(data, pos)
+				if !ok {
+					return 0, false
+				}
+				pos = next
+				continue
+			}
+			if b == '{' || b == '[' {
+				depth++
+			} else if b == '}' || b == ']' {
+				depth--
+				if depth == 0 {
+					return pos + 1, true
+				}
+			}
+			pos++
+		}
+		return 0, false
+	default:
+		start := pos
+		for pos < len(data) {
+			switch data[pos] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return pos, pos > start
+			default:
+				pos++
+			}
+		}
+		return pos, pos > start
+	}
+}
+
+// walkOpenAIJSONObjectFieldsSWAR visits every top-level member of a JSON object
+// slice using SWAR string skipping. It returns false if the input does not have
+// clean object syntax or contains escaped keys so callers can fall back cleanly.
+func walkOpenAIJSONObjectFieldsSWAR(data []byte, fn func(key string, valStart, valEnd int) bool) bool {
+	pos := skipOpenAIJSONSpace(data, 0)
+	if pos >= len(data) || data[pos] != '{' {
+		return false
+	}
+	pos = skipOpenAIJSONSpace(data, pos+1)
+	if pos >= len(data) {
+		return false
+	}
+	if data[pos] == '}' {
+		return skipOpenAIJSONSpace(data, pos+1) == len(data)
+	}
+	for {
+		pos = skipOpenAIJSONSpace(data, pos)
+		if pos >= len(data) || data[pos] != '"' {
+			return false
+		}
+		keyStart := pos
+		keyEnd, ok := skipOpenAIJSONStringSWAR(data, pos)
+		if !ok {
+			return false
+		}
+		keyInner := data[keyStart+1 : keyEnd-1]
+		if bytes.IndexByte(keyInner, '\\') >= 0 {
+			return false
+		}
+		pos = skipOpenAIJSONSpace(data, keyEnd)
+		if pos >= len(data) || data[pos] != ':' {
+			return false
+		}
+		valStart := skipOpenAIJSONSpace(data, pos+1)
+		valEnd, ok := skipOpenAIJSONValueSWAR(data, valStart)
+		if !ok {
+			return false
+		}
+		if !fn(unsafe.String(unsafe.SliceData(keyInner), len(keyInner)), valStart, valEnd) {
+			return true
+		}
+		pos = skipOpenAIJSONSpace(data, valEnd)
+		if pos >= len(data) {
+			return false
+		}
+		if data[pos] == ',' {
+			pos++
+			continue
+		}
+		if data[pos] == '}' {
+			return skipOpenAIJSONSpace(data, pos+1) == len(data)
+		}
+		return false
+	}
+}
+
+func walkOpenAIJSONArrayItemsSWAR(data []byte, fn func(itemStart, itemEnd int) bool) bool {
+	pos := skipOpenAIJSONSpace(data, 0)
+	if pos >= len(data) || data[pos] != '[' {
+		return false
+	}
+	pos = skipOpenAIJSONSpace(data, pos+1)
+	if pos >= len(data) {
+		return false
+	}
+	if data[pos] == ']' {
+		return skipOpenAIJSONSpace(data, pos+1) == len(data)
+	}
+	for {
+		itemStart := skipOpenAIJSONSpace(data, pos)
+		itemEnd, ok := skipOpenAIJSONValueSWAR(data, itemStart)
+		if !ok {
+			return false
+		}
+		if !fn(itemStart, itemEnd) {
+			return true
+		}
+		pos = skipOpenAIJSONSpace(data, itemEnd)
+		if pos >= len(data) {
+			return false
+		}
+		if data[pos] == ',' {
+			pos++
+			continue
+		}
+		if data[pos] == ']' {
+			return skipOpenAIJSONSpace(data, pos+1) == len(data)
+		}
+		return false
+	}
+}
+
+func decodeOpenAIJSONStringSpan(raw []byte) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return unsafe.String(unsafe.SliceData(inner), len(inner)), true
+	}
+	var decoded string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return "", false
+	}
+	return decoded, true
+}
+
+func makeRawGJSONContainer(body []byte, start, end int) gjson.Result {
+	if start >= end {
+		return gjson.Result{}
+	}
+	if body[start] == '[' || body[start] == '{' {
+		return gjson.Result{
+			Type:  gjson.JSON,
+			Raw:   openAIWSPayloadStringView(body[start:end]),
+			Index: start,
+		}
+	}
+	res := parseRawJSONView(body[start:end])
+	res.Index = start
+	return res
+}
+
+func rememberOpenAIResponsesClientInstructionsFromView(c *gin.Context, view openAIRequestView) {
+	if c == nil {
+		return
+	}
+	raw := ""
+	if view.HasInstructions {
+		raw = compactOpenAIResponsesInstructionsRaw(view.InstructionsRaw)
+	}
+	c.Set(openAIResponsesClientInstructionsKey, openAIResponsesClientInstructions{raw: raw})
+	c.Set(openAIResponsesInstructionsEchoRestoreKey, "")
+}
+
+// WalkOpenAIJSONObjectFieldsSWAR visits top-level JSON object members with SWAR
+// string skipping so ingress parsers can avoid gjson's byte-by-byte parseSquash.
+func WalkOpenAIJSONObjectFieldsSWAR(data []byte, fn func(key string, valStart, valEnd int) bool) bool {
+	return walkOpenAIJSONObjectFieldsSWAR(data, fn)
+}
+
+var (
+	openAIResponsesParametersShortHint  = []byte("ramet")
+	openAIResponsesInputSchemaShortHint = []byte("_sch")
+	openAIResponsesParametersKeyBytes   = []byte(`"parameters"`)
+	openAIResponsesInputSchemaKeyBytes  = []byte(`"input_schema"`)
+)
+
+// openAIResponsesInputCanSkipToolSchemaScan reports whether an already-validated
+// input array definitely cannot contain any tool schema member that
+// sanitizeOpenAIResponsesToolSchemas could rewrite.
+func openAIResponsesInputCanSkipToolSchemaScan(body []byte, inputStart, inputEnd int, mayEscape func() bool) bool {
+	if inputEnd <= inputStart || inputEnd > len(body) {
+		return false
+	}
+	inputBytes := body[inputStart:inputEnd]
+	if (bytes.Contains(inputBytes, openAIResponsesParametersShortHint) && bytes.Contains(inputBytes, openAIResponsesParametersKeyBytes)) ||
+		(bytes.Contains(inputBytes, openAIResponsesInputSchemaShortHint) && bytes.Contains(inputBytes, openAIResponsesInputSchemaKeyBytes)) {
+		return false
+	}
+	if mayEscape != nil {
+		return !mayEscape()
+	}
+	return !JSONMayEscapePlainASCII(inputBytes)
+}
+
+// checkOpenAIResponsesInputReplayAndIDs inspects an input array in a single SWAR
+// pass to determine whether reasoning.content replay cleanup or input item ID
+// sanitization has any work to do.
+func checkOpenAIResponsesInputReplayAndIDs(input gjson.Result) (needsReasoningContentFix, needsItemIDSanitize bool) {
+	if !input.IsArray() {
+		return false, false
+	}
+	inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+	checkReasoning := bytes.Contains(inputBytes, []byte("reasoning"))
+	checkIDs := bytes.Contains(inputBytes, openAIResponsesIDFieldBytes) ||
+		bytes.Contains(inputBytes, openAIResponsesCallIDFieldBytes)
+	if !checkReasoning && !checkIDs {
+		if !JSONMayEscapePlainASCII(inputBytes) {
+			return false, false
+		}
+		checkReasoning = true
+		checkIDs = true
+	}
+
+	fallback := false
+	ok := walkOpenAIJSONArrayItemsSWAR(inputBytes, func(itemStart, itemEnd int) bool {
+		itemBytes := inputBytes[itemStart:itemEnd]
+		if len(itemBytes) == 0 || itemBytes[0] != '{' {
+			return true
+		}
+		var itemType, idStr string
+		var seenType, seenID, idIsString, seenCallID, seenContent bool
+		var contentStart, contentEnd int
+		itemOK := walkOpenAIJSONObjectFieldsSWAR(itemBytes, func(key string, valStart, valEnd int) bool {
+			switch key {
+			case "type":
+				if seenType {
+					fallback = true
+					return false
+				}
+				seenType = true
+				if s, ok := decodeOpenAIJSONStringSpan(itemBytes[valStart:valEnd]); ok {
+					itemType = s
+				}
+			case "id":
+				if seenID {
+					fallback = true
+					return false
+				}
+				seenID = true
+				if s, ok := decodeOpenAIJSONStringSpan(itemBytes[valStart:valEnd]); ok {
+					idStr = s
+					idIsString = true
+				}
+			case "call_id":
+				if seenCallID {
+					fallback = true
+					return false
+				}
+				seenCallID = true
+			case "content":
+				if seenContent {
+					fallback = true
+					return false
+				}
+				seenContent = true
+				contentStart = valStart
+				contentEnd = valEnd
+			}
+			return true
+		})
+		if !itemOK || fallback {
+			fallback = true
+			return false
+		}
+		trimmedType := strings.TrimSpace(itemType)
+		if checkReasoning && trimmedType == "reasoning" && seenContent && contentEnd > contentStart && itemBytes[contentStart] == '[' {
+			inner := skipOpenAIJSONSpace(itemBytes[contentStart:contentEnd], 1)
+			if inner < contentEnd-contentStart && itemBytes[contentStart+inner] != ']' {
+				needsReasoningContentFix = true
+			}
+		}
+		if checkIDs {
+			if seenCallID && shouldStripOpenAIResponsesNonPairCallID(trimmedType) {
+				needsItemIDSanitize = true
+			}
+			if seenID && idIsString && shouldStripOpenAIResponsesInputItemID(trimmedType, idStr) {
+				needsItemIDSanitize = true
+			}
+		}
+		return !(needsReasoningContentFix && needsItemIDSanitize)
+	})
+	if !ok || fallback {
+		return true, true
+	}
+	return needsReasoningContentFix, needsItemIDSanitize
 }
 
 func newOpenAIRequestView(body []byte) openAIRequestView {
@@ -1270,29 +1656,20 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 		safetyIdentifierField
 		promptCacheOptionsField
 		inputField
-		allRequestViewFields = modelField | streamField | promptCacheKeyField |
-			previousResponseIDField | serviceTierField | reasoningField | reasoningEffortTopField |
-			metadataField | instructionsField | storeField | parallelToolCallsField |
-			textVerbosityField | textFormatTypeField | responseFormatField |
-			maxOutputTokensField | maxTokensField |
-			maxCompletionTokensField | promptCacheRetentionField | safetyIdentifierField |
-			promptCacheOptionsField | inputField
+		toolsField
+		toolChoiceField
 	)
 
 	view := openAIRequestView{body: body, InstructionsEmpty: true}
-	root := parseRawJSONView(body)
-	if !root.IsObject() {
-		return view
-	}
 	var seen uint32
-	// parseRawJSONView reads body without copying, so extracted strings alias the
-	// body. They flow into usage logs and async tasks that outlive the request, so
-	// clone them; otherwise a multi-MB body stays alive after its budget is freed.
+	// Extracted strings alias body when read without copying. Clone strings that
+	// can flow into usage logs and async tasks that outlive the request.
 	field := func(value gjson.Result) string {
 		return strings.Clone(strings.TrimSpace(value.String()))
 	}
-	root.ForEach(func(key, value gjson.Result) bool {
-		switch key.Str {
+
+	applyField := func(key string, value gjson.Result, valStart, valEnd int) {
+		switch key {
 		case "model":
 			if seen&modelField == 0 {
 				view.Model = field(value)
@@ -1324,6 +1701,9 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 				if effort := value.Get("effort"); effort.Exists() {
 					view.ReasoningEffort = field(effort)
 					seen |= reasoningField
+				}
+				if mode := value.Get("mode"); mode.Exists() && mode.Type == gjson.String {
+					view.HasReasoningMode = true
 				}
 			}
 		case "reasoning_effort":
@@ -1405,13 +1785,80 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 				view.HasPromptCacheOptions = true
 				seen |= promptCacheOptionsField
 			}
+		case "messages", "prompt", "commands":
+			view.HasLegacyIngressFields = true
 		case "input":
 			if seen&inputField == 0 {
 				view.Input = value
+				view.InputStart = valStart
+				view.InputEnd = valEnd
 				seen |= inputField
 			}
+		case "tools":
+			if seen&toolsField == 0 {
+				view.Tools = value
+				seen |= toolsField
+			}
+		case "tool_choice":
+			if seen&toolChoiceField == 0 {
+				view.ToolChoice = value
+				seen |= toolChoiceField
+			}
 		}
-		return seen != allRequestViewFields
+	}
+
+	// Fast SWAR scan skips multi-MB input strings at 8 bytes/iteration instead of
+	// gjson's byte-by-byte parseSquash. Fall back to gjson on non-standard inputs.
+	topFields := make([]codexRawTopField, 0, 16)
+	duplicateTopKey := false
+	swarOK := walkOpenAIJSONObjectFieldsSWAR(body, func(key string, valStart, valEnd int) bool {
+		if !duplicateTopKey {
+			for i := range topFields {
+				if topFields[i].key == key {
+					duplicateTopKey = true
+					break
+				}
+			}
+			if !duplicateTopKey {
+				topFields = append(topFields, codexRawTopField{
+					key:    key,
+					rawVal: body[valStart:valEnd],
+				})
+			}
+		}
+		switch key {
+		case "input", "tools", "tool_choice":
+			applyField(key, makeRawGJSONContainer(body, valStart, valEnd), valStart, valEnd)
+		case "model", "stream", "prompt_cache_key", "previous_response_id", "service_tier",
+			"reasoning", "reasoning_effort", "metadata", "instructions", "store",
+			"parallel_tool_calls", "text", "response_format", "max_output_tokens", "max_tokens",
+			"max_completion_tokens", "prompt_cache_retention", "safety_identifier",
+			"prompt_cache_options", "messages", "prompt", "commands":
+			val := parseRawJSONView(body[valStart:valEnd])
+			val.Index = valStart
+			applyField(key, val, valStart, valEnd)
+		}
+		return true
+	})
+	if swarOK {
+		view.IsObject = true
+		if !duplicateTopKey {
+			view.topFields = topFields
+			view.topFieldsClean = true
+		}
+		return view
+	}
+
+	view = openAIRequestView{body: body, InstructionsEmpty: true}
+	seen = 0
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
+		return view
+	}
+	view.IsObject = true
+	root.ForEach(func(key, value gjson.Result) bool {
+		applyField(key.Str, value, value.Index, value.Index+len(value.Raw))
+		return true
 	})
 	return view
 }
@@ -2967,7 +3414,11 @@ func openAIJSONValueMayContainImageInput(value gjson.Result) bool {
 var openAIBase64PrefixBytes = []byte("base64,")
 
 func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
-	if len(body) == 0 || !openAIRequestBodyMayContainEmptyBase64DataURI(body) || !openAIRequestBodyMayContainInputImageToken(body) {
+	return openAIRequestBodyMayContainEmptyBase64InputImageWithEscape(body, nil)
+}
+
+func openAIRequestBodyMayContainEmptyBase64InputImageWithEscape(body []byte, mayEscape func() bool) bool {
+	if len(body) == 0 || !openAIRequestBodyMayContainEmptyBase64DataURIWithEscape(body, mayEscape) || !openAIRequestBodyMayContainInputImageToken(body) {
 		return false
 	}
 	input := parseRawJSONView(body).Get("input")
@@ -2981,14 +3432,18 @@ func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
 // 非空 base64 图片在 "base64," 后紧跟 ASCII base64 字符，单字节即可跳过；
 // 仅当存在 \u 平面 ASCII 转义、或某个 "base64," 后紧跟纯空白/转义并以引号结束时返回 true。
 func openAIRequestBodyMayContainEmptyBase64DataURI(body []byte) bool {
-	if JSONMayEscapePlainASCII(body) {
-		return true
-	}
+	return openAIRequestBodyMayContainEmptyBase64DataURIWithEscape(body, nil)
+}
+
+func openAIRequestBodyMayContainEmptyBase64DataURIWithEscape(body []byte, mayEscape func() bool) bool {
 	rest := body
 	for {
 		idx := bytes.Index(rest, openAIBase64PrefixBytes)
 		if idx < 0 {
-			return false
+			if mayEscape != nil {
+				return mayEscape()
+			}
+			return JSONMayEscapePlainASCII(body)
 		}
 		i := idx + len(openAIBase64PrefixBytes)
 		for i < len(rest) {

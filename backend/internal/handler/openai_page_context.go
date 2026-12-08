@@ -7,8 +7,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/tidwall/gjson"
 )
 
 var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
@@ -23,8 +25,40 @@ var codexContextTagName = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
 // The type and namespace are JSON strings, which appear literally unless a
 // \u escape spells their letters; without either the body cannot match.
 func mayContainCodexAgentContext(body []byte) bool {
-	if !service.JSONMayEscapePlainASCII(body) &&
-		(!bytes.Contains(body, []byte("function_call_output")) || !bytes.Contains(body, []byte("agent"))) {
+	hasLiterals := bytes.Contains(body, []byte("mespa")) &&
+		bytes.Contains(body, []byte(`"namespace"`)) &&
+		bytes.Contains(body, []byte("function_call_output")) &&
+		bytes.Contains(body, []byte("agent"))
+	if !hasLiterals && !service.JSONMayEscapePlainASCII(body) {
+		return false
+	}
+	return service.ResponsesInputHasAgentFunctionCallOutput(body)
+}
+
+func mayContainCodexAgentContextWithInput(body []byte, input gjson.Result, mayEscape func() bool) bool {
+	if input.IsArray() {
+		inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+		hasLiterals := bytes.Contains(inputBytes, []byte("mespa")) &&
+			bytes.Contains(inputBytes, []byte(`"namespace"`)) &&
+			bytes.Contains(inputBytes, []byte("function_call_output")) &&
+			bytes.Contains(inputBytes, []byte("agent"))
+		if !hasLiterals && !mayEscape() {
+			return false
+		}
+		found := false
+		input.ForEach(func(_, item gjson.Result) bool {
+			if !item.IsObject() || item.Get("type").String() != "function_call_output" || item.Get("namespace").String() != "agent" {
+				return true
+			}
+			if strings.TrimSpace(item.Get("call_id").String()) != "" {
+				return true
+			}
+			found = true
+			return false
+		})
+		return found
+	}
+	if !mayEscape() {
 		return false
 	}
 	return service.ResponsesInputHasAgentFunctionCallOutput(body)
@@ -33,7 +67,21 @@ func mayContainCodexAgentContext(body []byte) bool {
 // Codex injects external context as standalone outputs, without a model tool call.
 // Use the legacy user-message representation for HTTP Responses interoperability.
 func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
-	if !mayContainCodexAgentContext(body) || !hasUniqueJSONMembers(body) {
+	if !mayContainCodexAgentContext(body) {
+		return body, false
+	}
+	return normalizeCodexUntrustedContextBody(body)
+}
+
+func normalizeCodexUntrustedContextWithInput(body []byte, input gjson.Result, mayEscape func() bool) ([]byte, bool) {
+	if !mayContainCodexAgentContextWithInput(body, input, mayEscape) {
+		return body, false
+	}
+	return normalizeCodexUntrustedContextBody(body)
+}
+
+func normalizeCodexUntrustedContextBody(body []byte) ([]byte, bool) {
+	if !hasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage

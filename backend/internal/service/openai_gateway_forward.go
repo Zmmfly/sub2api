@@ -34,7 +34,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	clearOpenAIResponsesClientToolMapping(c)
 	clearOpenAIResponsesNamespaceNames(c)
 	setCodexToolNameReverse(c, nil)
-	rememberOpenAIResponsesClientInstructions(c, body)
+	requestView := newOpenAIRequestView(body)
+	rememberOpenAIResponsesClientInstructionsFromView(c, requestView)
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
@@ -67,36 +68,61 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
 
+	bodyMayEscapeChecked := false
+	bodyMayEscape := false
+	getBodyMayEscape := func() bool {
+		if !bodyMayEscapeChecked {
+			bodyMayEscape = JSONMayEscapePlainASCII(body)
+			bodyMayEscapeChecked = true
+		}
+		return bodyMayEscape
+	}
+	resetBodyView := func(next []byte) {
+		body = next
+		requestView = newOpenAIRequestView(body)
+		bodyMayEscapeChecked = false
+	}
+
 	normalizedBody, normalized, err := normalizeOpenAICodexCompactReasoningEffortForAccount(c, account, body)
 	if err != nil {
 		return nil, err
 	}
 	if normalized {
-		body = normalizedBody
+		resetBodyView(normalizedBody)
 	}
 	bodyValidated := isOpenAIRequestBodyJSONValidated(c)
-	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressValidated(s.cfg, body, bodyValidated)
-	if legacyIngressErr != nil {
-		return nil, legacyIngressErr
-	}
-	if legacyIngressChanged {
-		body = legacyIngressBody
+	if !(bodyValidated && requestView.IsObject && !requestView.HasLegacyIngressFields) {
+		legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressValidated(s.cfg, body, bodyValidated)
+		if legacyIngressErr != nil {
+			return nil, legacyIngressErr
+		}
+		if legacyIngressChanged {
+			resetBodyView(legacyIngressBody)
+		}
 	}
 	// 在分流到 passthrough / Codex transform / 原生 ChatCompletions 之前统一修正
 	// 显式为 null 的工具 Schema type，否则 upstream 的 400 会被归一成可重试的 502，
 	// 同一份坏定义在账号池里反复重放。
-	if sanitizedToolBody, toolSchemaSanitized, toolSchemaErr := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); toolSchemaErr != nil {
+	skipInputStart, skipInputEnd := 0, 0
+	if bodyValidated && requestView.Input.IsArray() &&
+		openAIResponsesInputCanSkipToolSchemaScan(body, requestView.InputStart, requestView.InputEnd, getBodyMayEscape) {
+		skipInputStart, skipInputEnd = requestView.InputStart, requestView.InputEnd
+	}
+	if sanitizedToolBody, toolSchemaSanitized, toolSchemaErr := sanitizeOpenAIResponsesToolSchemasForPlatformValidated(body, account.Platform, bodyValidated, skipInputStart, skipInputEnd); toolSchemaErr != nil {
 		return nil, toolSchemaErr
 	} else if toolSchemaSanitized {
-		body = sanitizedToolBody
+		resetBodyView(sanitizedToolBody)
 	}
 	if account.IsOpenAIOAuthLike() {
-		reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, account.GetMappedModel(gjson.GetBytes(body, "model").String()))
-		if reasoningErr != nil {
-			return nil, fmt.Errorf("normalize OpenAI Responses reasoning.mode: %w", reasoningErr)
-		}
-		if reasoningChanged {
-			body = reasoningBody
+		mappedReasoningModel := account.GetMappedModel(requestView.Model)
+		if isOpenAIGPT6Model(mappedReasoningModel) || requestView.HasReasoningMode {
+			reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, mappedReasoningModel)
+			if reasoningErr != nil {
+				return nil, fmt.Errorf("normalize OpenAI Responses reasoning.mode: %w", reasoningErr)
+			}
+			if reasoningChanged {
+				resetBodyView(reasoningBody)
+			}
 		}
 	}
 	responsesLite := account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
@@ -115,39 +141,47 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, liteErr
 		}
 		if changed {
-			body = liteBody
+			resetBodyView(liteBody)
 		}
 	}
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
 	compactPath := isOpenAIResponsesCompactPath(c)
 	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
-		body, err = flattenOpenAIResponsesNamespaces(c, body)
-		if err != nil {
-			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+		flattenedBody, flattenErr := flattenOpenAIResponsesNamespaces(c, body)
+		if flattenErr != nil {
+			setOpsUpstreamError(c, http.StatusBadRequest, flattenErr.Error(), "")
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-				"type": "invalid_request_error", "message": err.Error(), "param": "tools",
+				"type": "invalid_request_error", "message": flattenErr.Error(), "param": "tools",
 			}})
-			return nil, err
+			return nil, flattenErr
+		}
+		if len(flattenedBody) != len(body) || !bytes.Equal(flattenedBody, body) {
+			resetBodyView(flattenedBody)
 		}
 	}
 	if shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) &&
-		bytes.Contains(body, openAIResponsesNamespaceFieldBytes) {
+		requestView.Input.IsArray() &&
+		bytes.Contains(body[requestView.InputStart:requestView.InputEnd], []byte("mespa")) &&
+		bytes.Contains(body[requestView.InputStart:requestView.InputEnd], openAIResponsesNamespaceFieldBytes) {
 		keepToolCallNamespaces := shouldKeepOpenAIResponsesToolCallNamespaces(
 			account, wsDecision.Transport, passthroughEnabled, compactPath, body,
 		)
 		keepExternalMessageNamespaces := shouldKeepOpenAIResponsesExternalMessageNamespaces(
 			account, wsDecision.Transport, passthroughEnabled, compactPath,
 		)
-		body, err = stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
+		strippedBody, stripErr := stripOpenAIResponsesInputNamespacesWithOptions(body, openAIResponsesInputNamespaceStripOptions{
 			keepToolCallNamespaces:        keepToolCallNamespaces,
 			keepExternalMessageNamespaces: keepExternalMessageNamespaces,
 		})
-		if err != nil {
-			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+		if stripErr != nil {
+			setOpsUpstreamError(c, http.StatusBadRequest, stripErr.Error(), "")
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-				"type": "invalid_request_error", "message": err.Error(), "param": "input",
+				"type": "invalid_request_error", "message": stripErr.Error(), "param": "input",
 			}})
-			return nil, err
+			return nil, stripErr
+		}
+		if len(strippedBody) != len(body) || !bytes.Equal(strippedBody, body) {
+			resetBodyView(strippedBody)
 		}
 	}
 
@@ -159,12 +193,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if adaptErr != nil {
 			return nil, fmt.Errorf("adapt DeepSeek Responses client tools: %w", adaptErr)
 		}
-		body = adaptedBody
+		resetBodyView(adaptedBody)
 		setOpenAIResponsesClientToolMapping(c, mapping)
 	}
 
 	originalBody := body
-	requestView := newOpenAIRequestView(body)
 	rememberOpenCodeInboundSessionFromView(c, requestView)
 	reqModel, reqStream, promptCacheKey := requestView.Model, requestView.Stream, requestView.PromptCacheKey
 	originalModel := reqModel
@@ -216,28 +249,36 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body, startTime)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
-	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
-		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
-		if reasoningErr != nil {
-			return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
+	deferCodexInputReplayAndIDs := !passthroughEnabled && account.UsesOpenAICodexProtocol() && account.IsOpenAI() && account.IsOpenAIOAuthLike()
+	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) && !deferCodexInputReplayAndIDs {
+		needsReasoningContentFix, needsItemIDSanitize := checkOpenAIResponsesInputReplayAndIDs(requestView.Input)
+		if needsReasoningContentFix {
+			normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
+			if reasoningErr != nil {
+				return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
+			}
+			if reasoningChanged {
+				body = normalizedReasoningBody
+				originalBody = normalizedReasoningBody
+				requestView = newOpenAIRequestView(normalizedReasoningBody)
+				bodyMayEscapeChecked = false
+				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+				originalModel = reqModel
+			}
 		}
-		if reasoningChanged {
-			body = normalizedReasoningBody
-			originalBody = normalizedReasoningBody
-			requestView = newOpenAIRequestView(normalizedReasoningBody)
-			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
-		}
-		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithInput(body, requestView.Input)
-		if sanitizeErr != nil {
-			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
-		}
-		if changed {
-			body = sanitizedBody
-			originalBody = sanitizedBody
-			requestView = newOpenAIRequestView(sanitizedBody)
-			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
+		if needsItemIDSanitize {
+			sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithInput(body, requestView.Input)
+			if sanitizeErr != nil {
+				return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
+			}
+			if changed {
+				body = sanitizedBody
+				originalBody = sanitizedBody
+				requestView = newOpenAIRequestView(sanitizedBody)
+				bodyMayEscapeChecked = false
+				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+				originalModel = reqModel
+			}
 		}
 	}
 
@@ -473,7 +514,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	// /responses/compact 是会话压缩请求：上游不接受 tool_choice（400 unknown_parameter），
 	// 注入 image_generation 工具也没有意义，整块豁免。
-	if imageGenerationAllowed && !isCompactRequest && (codexImageGenerationBridgeEnabled || isOpenAIImageGenerationModel(requestView.Model) || openAIRequestBodyImageGenerationToolNeedsNormalization(body) || isOpenAIImageGenerationModel(upstreamModel)) {
+	if imageGenerationAllowed && !isCompactRequest && (codexImageGenerationBridgeEnabled || isOpenAIImageGenerationModel(requestView.Model) || openAIRequestViewImageGenerationToolNeedsNormalization(requestView.Tools) || isOpenAIImageGenerationModel(upstreamModel)) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -540,87 +581,196 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	codexRawOrphanCleanupDone := false
 	if account.UsesOpenAICodexProtocol() {
-		decoded, decodeErr := ensureReqBody()
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
 		// Responses OAuth 与 Chat 兼容入口保持一致：纯文本 system 可以无损提升后删除，
 		// JSON object 模式仍需在 input 中保留 JSON 指令供上游兼容校验。
 		omitPromotedSystemMessages := !strings.EqualFold(requestView.TextFormatType, "json_object")
-		codexResult := codexTransformResult{}
-		if compatMessagesBridge {
-			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
-				IsCodexCLI:                          isCodexCLI,
-				IsCompact:                           isCompactRequest,
-				SkipDefaultInstructions:             true,
-				PreserveToolCallIDs:                 true,
-				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
-				ResponsesLite:                       responsesLite,
-			})
-			ensureCodexOAuthInstructionsField(decoded)
-			markDecodedModified()
-		} else {
-			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
-				IsCodexCLI:                          isCodexCLI,
-				IsCompact:                           isCompactRequest,
-				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
-				ResponsesLite:                       responsesLite,
-			})
-		}
-		if codexResult.Error != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": codexResult.Error.Error()}})
-			return nil, codexResult.Error
-		}
-		setCodexToolNameReverse(c, codexResult.ToolNameReverse)
-		if codexResult.Modified {
-			markDecodedModified()
-		}
-		// 带真实 device_id 时补齐 client_metadata 安装标识，与真实 Codex 对齐（compact 形态不同，跳过）。
-		if !isCompactRequest && applyCodexClientMetadata(decoded, account) {
-			markDecodedModified()
-		}
-		if currentClientPromptCacheKey, ok := decoded["prompt_cache_key"].(string); ok {
-			clientPromptCacheKey = currentClientPromptCacheKey
-		}
-		// Account namespace is orthogonal to fingerprint convergence: preserve
-		// each client's identity cardinality, but never reuse it across OAuth
-		// credentials after scheduler failover.
-		if !isCompactRequest && applyCodexAccountIdentityClientMetadataMap(decoded, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c)) {
-			markDecodedModified()
-		}
-		stageCodexFingerprintIDs(c, nil)
-		// 指纹收敛：一次性解析收敛 ID，请求体和出站头共享同一份 IDs（保证 turn_id 等随机字段一致）。
-		// fingerprintIDs 在此处解析，后续 buildUpstreamRequest 中使用同一份。
-		if !isCompactRequest {
+		rawHandled := false
+		if reqBody == nil && !compatMessagesBridge && !isCompactRequest && !requestView.patchesDisabled {
 			var clientHeaders http.Header
 			if c != nil && c.Request != nil {
 				clientHeaders = c.Request.Header
 			}
 			fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
-			if fpIDs != nil {
-				if applyCodexFingerprintClientMetadata(decoded, fpIDs) {
-					markDecodedModified()
+			var preParsedTopFields []codexRawTopField
+			if requestView.topFieldsClean {
+				preParsedTopFields = requestView.topFields
+			}
+			rawOut, rawErr := applyCodexOAuthTransformRawFastPath(codexOAuthRawFastPathInput{
+				Body:               body,
+				BodyValidated:      bodyValidated,
+				PreParsedTopFields: preParsedTopFields,
+				Patches:            requestView.patches,
+				TransformOpts: codexOAuthTransformOptions{
+					IsCodexCLI:                          isCodexCLI,
+					IsCompact:                           isCompactRequest,
+					OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
+					ResponsesLite:                       responsesLite,
+				},
+				Account:                  account,
+				IdentitySource:           codexAccountIdentitySource(c, account),
+				APIKeyID:                 getAPIKeyIDFromContext(c),
+				ClientSessionID:          codexClientSessionID(c),
+				FingerprintIDs:           fpIDs,
+				DeletePreviousResponseID: wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 && !account.IsOpenAIApiKey(),
+				StripReasoningContent:    deferCodexInputReplayAndIDs,
+			})
+			if rawErr != nil {
+				return nil, rawErr
+			}
+			if rawOut.Handled {
+				rawHandled = true
+				setCodexToolNameReverse(c, rawOut.Result.ToolNameReverse)
+				stageCodexFingerprintIDs(c, fpIDs)
+				body = rawOut.Body
+				if bodyMayEscape {
+					bodyMayEscapeChecked = false
+				}
+				requestView.body = body
+				requestView.Model = rawOut.Model
+				requestView.ReasoningEffort = rawOut.ReasoningEffort
+				requestView.ReasoningEffortTop = rawOut.ReasoningEffortTop
+				requestView.HasInstructions = rawOut.HasInstructions
+				requestView.InstructionsRaw = rawOut.InstructionsRaw
+				requestView.InstructionsEmpty = rawOut.InstructionsEmpty
+				requestView.HasPreviousResponseID = rawOut.HasPreviousResponse
+				requestView.HasMaxCompletionTokens = false
+				requestView.HasPromptCacheRetention = false
+				requestView.HasSafetyIdentifier = false
+				requestView.Input = gjson.Result{}
+				requestView.patches = nil
+				requestView.patchesDisabled = false
+				bodyModified = false
+				codexRawOrphanCleanupDone = rawOut.OrphanCleanupDone
+
+				if rawOut.Result.NormalizedModel != "" {
+					upstreamModel = rawOut.Result.NormalizedModel
+				}
+				if rawOut.ClientPromptCacheKey != "" {
+					clientPromptCacheKey = rawOut.ClientPromptCacheKey
+				}
+				if strings.TrimSpace(clientPromptCacheKey) != "" {
+					promptCacheKey = clientPromptCacheKey
+				} else if rawOut.FinalPromptCacheKey != "" {
+					promptCacheKey = rawOut.FinalPromptCacheKey
+				} else if rawOut.Result.PromptCacheKey != "" {
+					promptCacheKey = rawOut.Result.PromptCacheKey
 				}
 			}
-			// 将 fpIDs 存入 gin context，供 buildUpstreamRequest 中头改写使用。
-			// 无条件覆写（含 nil）：failover 从收敛账号切到 off 账号时，上一
-			// 账号的 IDs 不得残留（stageCodexFingerprintIDs 注释）。
-			stageCodexFingerprintIDs(c, fpIDs)
 		}
-		if codexResult.NormalizedModel != "" {
-			upstreamModel = codexResult.NormalizedModel
-		}
-		if strings.TrimSpace(clientPromptCacheKey) != "" {
-			// The body now carries an account-scoped value. Keep the original here
-			// so the header builder derives the same namespace exactly once.
-			promptCacheKey = clientPromptCacheKey
-		} else if currentPromptCacheKey, ok := decoded["prompt_cache_key"].(string); ok && currentPromptCacheKey != "" {
-			// Fingerprint convergence may inject a default key when the client did
-			// not provide one; preserve that existing fallback.
-			promptCacheKey = currentPromptCacheKey
-		} else if codexResult.PromptCacheKey != "" {
-			promptCacheKey = codexResult.PromptCacheKey
+		if !rawHandled {
+			if deferCodexInputReplayAndIDs {
+				needsReasoningContentFix, needsItemIDSanitize := checkOpenAIResponsesInputReplayAndIDs(requestView.Input)
+				if needsReasoningContentFix {
+					if err := flushPatches(); err != nil {
+						return nil, err
+					}
+					normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
+					if reasoningErr != nil {
+						return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
+					}
+					if reasoningChanged {
+						body = normalizedReasoningBody
+						requestView = newOpenAIRequestView(normalizedReasoningBody)
+						bodyMayEscapeChecked = false
+						reqBody = nil
+					}
+				}
+				if needsItemIDSanitize {
+					if err := flushPatches(); err != nil {
+						return nil, err
+					}
+					sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithInput(body, requestView.Input)
+					if sanitizeErr != nil {
+						return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
+					}
+					if changed {
+						body = sanitizedBody
+						requestView = newOpenAIRequestView(sanitizedBody)
+						bodyMayEscapeChecked = false
+						reqBody = nil
+					}
+				}
+			}
+			decoded, decodeErr := ensureReqBody()
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			codexResult := codexTransformResult{}
+			if compatMessagesBridge {
+				codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
+					IsCodexCLI:                          isCodexCLI,
+					IsCompact:                           isCompactRequest,
+					SkipDefaultInstructions:             true,
+					PreserveToolCallIDs:                 true,
+					OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
+					ResponsesLite:                       responsesLite,
+				})
+				ensureCodexOAuthInstructionsField(decoded)
+				markDecodedModified()
+			} else {
+				codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
+					IsCodexCLI:                          isCodexCLI,
+					IsCompact:                           isCompactRequest,
+					OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
+					ResponsesLite:                       responsesLite,
+				})
+			}
+			if codexResult.Error != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": codexResult.Error.Error()}})
+				return nil, codexResult.Error
+			}
+			setCodexToolNameReverse(c, codexResult.ToolNameReverse)
+			if codexResult.Modified {
+				markDecodedModified()
+			}
+			// 带真实 device_id 时补齐 client_metadata 安装标识，与真实 Codex 对齐（compact 形态不同，跳过）。
+			if !isCompactRequest && applyCodexClientMetadata(decoded, account) {
+				markDecodedModified()
+			}
+			if currentClientPromptCacheKey, ok := decoded["prompt_cache_key"].(string); ok {
+				clientPromptCacheKey = currentClientPromptCacheKey
+			}
+			// Account namespace is orthogonal to fingerprint convergence: preserve
+			// each client's identity cardinality, but never reuse it across OAuth
+			// credentials after scheduler failover.
+			if !isCompactRequest && applyCodexAccountIdentityClientMetadataMap(decoded, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c)) {
+				markDecodedModified()
+			}
+			stageCodexFingerprintIDs(c, nil)
+			// 指纹收敛：一次性解析收敛 ID，请求体和出站头共享同一份 IDs（保证 turn_id 等随机字段一致）。
+			// fingerprintIDs 在此处解析，后续 buildUpstreamRequest 中使用同一份。
+			if !isCompactRequest {
+				var clientHeaders http.Header
+				if c != nil && c.Request != nil {
+					clientHeaders = c.Request.Header
+				}
+				fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+				if fpIDs != nil {
+					if applyCodexFingerprintClientMetadata(decoded, fpIDs) {
+						markDecodedModified()
+					}
+				}
+				// 将 fpIDs 存入 gin context，供 buildUpstreamRequest 中头改写使用。
+				// 无条件覆写（含 nil）：failover 从收敛账号切到 off 账号时，上一
+				// 账号的 IDs 不得残留（stageCodexFingerprintIDs 注释）。
+				stageCodexFingerprintIDs(c, fpIDs)
+			}
+			if codexResult.NormalizedModel != "" {
+				upstreamModel = codexResult.NormalizedModel
+			}
+			if strings.TrimSpace(clientPromptCacheKey) != "" {
+				// The body now carries an account-scoped value. Keep the original here
+				// so the header builder derives the same namespace exactly once.
+				promptCacheKey = clientPromptCacheKey
+			} else if currentPromptCacheKey, ok := decoded["prompt_cache_key"].(string); ok && currentPromptCacheKey != "" {
+				// Fingerprint convergence may inject a default key when the client did
+				// not provide one; preserve that existing fallback.
+				promptCacheKey = currentPromptCacheKey
+			} else if codexResult.PromptCacheKey != "" {
+				promptCacheKey = codexResult.PromptCacheKey
+			}
 		}
 	}
 
@@ -694,7 +844,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		!account.IsOpenAIApiKey() && requestView.HasPreviousResponseID {
 		markPatchDelete("previous_response_id")
 	}
-	if openAIRequestBodyMayContainEmptyBase64InputImage(body) {
+	if openAIRequestBodyMayContainEmptyBase64InputImageWithEscape(body, getBodyMayEscape) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -739,7 +889,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		markPatchSet("service_tier", OpenAIFastTierPriority)
 	}
 
-	if account.UsesOpenAICodexProtocol() {
+	if account.UsesOpenAICodexProtocol() && !codexRawOrphanCleanupDone {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr

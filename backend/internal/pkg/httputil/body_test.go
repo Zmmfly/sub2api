@@ -168,3 +168,111 @@ func TestReadRequestBodyWithPrealloc_RespectsIdentityEncoding(t *testing.T) {
 		t.Fatalf("body mismatch: got %q", got)
 	}
 }
+func buildRealisticLenientJSONBenchPayload(targetBytes int, withControlByte bool) []byte {
+	var b bytes.Buffer
+	b.Grow(targetBytes + 4096)
+	b.WriteString(`{"model":"gpt-5.4","instructions":"You are Codex, a coding assistant.","input":[`)
+	chunk := `{"type":"function_call_output","call_id":"call_0001","output":"package main\n\nimport \"fmt\"\n\nfunc main() {\n\t// Realistic Go source code with quotes, escapes \\n, and UTF-8 中文注释\n\tfmt.Println(\"hello world\", nil)\n}\n` + strings.Repeat("func process(x int) int { return x*2 + 1 } // padding line with symbols: (){}[]\\n", 40) + `"}`
+	for i := 0; b.Len() < targetBytes; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		if withControlByte && i == 10 {
+			b.WriteString(`{"type":"message","role":"user","content":"line1`)
+			b.WriteByte('\n')
+			b.WriteString(`line2"}`)
+			continue
+		}
+		b.WriteString(chunk)
+	}
+	b.WriteString(`],"stream":true,"store":false}`)
+	return b.Bytes()
+}
+
+func TestNormalizeLenientJSONRequestBody_SWAREdgeCases(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []byte
+		want []byte
+	}{
+		{
+			name: "whitespace outside strings untouched",
+			in:   []byte("{\n\t\"a\":\r\n  \"hello world 0123456789abcdef\",\n\t\"b\": 1\n}\x00\x7f"),
+			want: []byte("{\n\t\"a\":\r\n  \"hello world 0123456789abcdef\",\n\t\"b\": 1\n}\x00\x7f"),
+		},
+		{
+			name: "control bytes inside strings at all 8-byte alignments",
+			in:   []byte(`{"k":"01234567` + "\x00" + `a` + "\x09" + `bb` + "\x0a" + `ccc` + "\x0d" + `dddd` + "\x1f" + `eeeee` + "\x7f" + `"}`),
+			want: []byte(`{"k":"01234567\u0000a\u0009bb\u000accc\u000ddddd\u001feeeee\u007f"}`),
+		},
+		{
+			name: "backslash immediately before raw control byte",
+			in:   []byte("{\"k\":\"abc\\\n\"}"),
+			want: []byte(`{"k":"abc\\u000a"}`),
+		},
+		{
+			name: "escaped quotes and double backslash before closing quote",
+			in:   []byte("{\"a\":\"12345678\\\"still inside\nstill\\\\\"}\n"),
+			want: []byte("{\"a\":\"12345678\\\"still inside\\u000astill\\\\\"}\n"),
+		},
+		{
+			name: "utf8 multibyte chars untouched",
+			in:   []byte(`{"msg":"中文测试🚀🔥0123456789abcdefghijklmnopqrstuvwxyz"}`),
+			want: []byte(`{"msg":"中文测试🚀🔥0123456789abcdefghijklmnopqrstuvwxyz"}`),
+		},
+		{
+			name: "unterminated string ending in backslash",
+			in:   []byte(`{"msg":"abc\`),
+			want: []byte(`{"msg":"abc\`),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeLenientJSONRequestBody(tc.in, 0)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+func BenchmarkNormalizeLenientJSONRequestBody_2MiB(b *testing.B) {
+	payload := buildRealisticLenientJSONBenchPayload(2<<20, false)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := NormalizeLenientJSONRequestBody(payload, 0)
+		if err != nil || len(out) != len(payload) {
+			b.Fatalf("unexpected result: len=%d err=%v", len(out), err)
+		}
+	}
+}
+
+func BenchmarkNormalizeLenientJSONRequestBody_8MiB(b *testing.B) {
+	payload := buildRealisticLenientJSONBenchPayload(8<<20, false)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := NormalizeLenientJSONRequestBody(payload, 0)
+		if err != nil || len(out) != len(payload) {
+			b.Fatalf("unexpected result: len=%d err=%v", len(out), err)
+		}
+	}
+}
+
+func BenchmarkNormalizeLenientJSONRequestBody_WithControlByte_2MiB(b *testing.B) {
+	payload := buildRealisticLenientJSONBenchPayload(2<<20, true)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := NormalizeLenientJSONRequestBody(payload, 0)
+		if err != nil || len(out) != len(payload)+5 {
+			b.Fatalf("unexpected result: len=%d err=%v", len(out), err)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net/http"
@@ -322,25 +323,35 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 	}
 
 	normalizedSize := int64(len(body))
-	inString := false
-	escaped := false
-	for _, b := range body {
-		if inString && isJSONControlByte(b) {
+	for i := 0; i < len(body); {
+		quoteOff := bytes.IndexByte(body[i:], '"')
+		if quoteOff < 0 {
+			break
+		}
+		i += quoteOff + 1
+		for i < len(body) {
+			i += lenientJSONPlainStringRun(body[i:])
+			if i >= len(body) {
+				break
+			}
+			b := body[i]
+			if b == '"' {
+				i++
+				break
+			}
+			if b == '\\' {
+				i++
+				if i < len(body) && !isJSONControlByte(body[i]) {
+					i++
+				}
+				continue
+			}
+			// Must be a JSON control byte (< 0x20 || == 0x7f).
 			if maxNormalizedBytes-normalizedSize < 5 {
 				return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
 			}
 			normalizedSize += 5
-			escaped = false
-			continue
-		}
-
-		switch {
-		case escaped:
-			escaped = false
-		case inString && b == '\\':
-			escaped = true
-		case b == '"':
-			inString = !inString
+			i++
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -355,28 +366,73 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 	// Allocate once after counting expansion, so escaped control bytes cannot
 	// bypass the ingress budget through append's geometric capacity growth.
 	out := make([]byte, 0, int(normalizedSize))
-	inString, escaped = false, false
-	for _, b := range body {
-		if inString && isJSONControlByte(b) {
+	copyFrom := 0
+	for i := 0; i < len(body); {
+		quoteOff := bytes.IndexByte(body[i:], '"')
+		if quoteOff < 0 {
+			break
+		}
+		i += quoteOff + 1
+		for i < len(body) {
+			i += lenientJSONPlainStringRun(body[i:])
+			if i >= len(body) {
+				break
+			}
+			b := body[i]
+			if b == '"' {
+				i++
+				break
+			}
+			if b == '\\' {
+				i++
+				if i < len(body) && !isJSONControlByte(body[i]) {
+					i++
+				}
+				continue
+			}
+			out = append(out, body[copyFrom:i]...)
 			out = appendJSONUnicodeEscape(out, b)
-			escaped = false
-			continue
+			i++
+			copyFrom = i
 		}
-		switch {
-		case escaped:
-			escaped = false
-		case inString && b == '\\':
-			escaped = true
-		case b == '"':
-			inString = !inString
-		}
-		out = append(out, b)
 	}
+	out = append(out, body[copyFrom:]...)
 	if err := ctx.Err(); err != nil {
 		releaseRequestBodyMemory(ctx, normalizedSize)
 		return requestBodyBuffer{}, err
 	}
 	return requestBodyBuffer{data: out, charged: normalizedSize}, nil
+}
+
+const (
+	lenientJSONSWAROnes = 0x0101010101010101
+	lenientJSONSWARHigh = 0x8080808080808080
+)
+
+func lenientJSONWordHasZeroByte(word uint64) bool {
+	return (word-lenientJSONSWAROnes)&^word&lenientJSONSWARHigh != 0
+}
+
+// lenientJSONPlainStringRun returns the leading length of bytes inside a JSON
+// string that are neither '"', '\\', nor JSON control bytes (< 0x20 or 0x7f).
+func lenientJSONPlainStringRun(bulk []byte) int {
+	offset := 0
+	for ; offset+8 <= len(bulk); offset += 8 {
+		word := binary.LittleEndian.Uint64(bulk[offset:])
+		if lenientJSONWordHasZeroByte(word^0x2222222222222222) ||
+			lenientJSONWordHasZeroByte(word^0x5c5c5c5c5c5c5c5c) ||
+			lenientJSONWordHasZeroByte(word&0xe0e0e0e0e0e0e0e0) ||
+			lenientJSONWordHasZeroByte(word^0x7f7f7f7f7f7f7f7f) {
+			break
+		}
+	}
+	for ; offset < len(bulk); offset++ {
+		b := bulk[offset]
+		if b == '"' || b == '\\' || b < 0x20 || b == 0x7f {
+			break
+		}
+	}
+	return offset
 }
 
 func trimUTF8BOM(body []byte) []byte {

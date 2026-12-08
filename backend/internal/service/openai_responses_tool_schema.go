@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -41,29 +42,60 @@ func shouldSanitizeOpenAIResponsesToolSchemaPatterns(platform string) bool {
 }
 
 func sanitizeOpenAIResponsesToolSchemasForPlatform(body []byte, platform string) ([]byte, bool, error) {
-	normalized := body
-	changed := false
-	if shouldRepairOpenAIResponsesNullToolSchemaType(platform) {
-		next, repaired, err := sanitizeOpenAIResponsesToolParameterTypes(normalized)
-		if err != nil {
+	return sanitizeOpenAIResponsesToolSchemasForPlatformValidated(body, platform, false, 0, 0)
+}
+
+func sanitizeOpenAIResponsesToolSchemasForPlatformValidated(
+	body []byte,
+	platform string,
+	validated bool,
+	skipInputStart int,
+	skipInputEnd int,
+) ([]byte, bool, error) {
+	if len(body) == 0 {
+		return body, false, nil
+	}
+	checkTypes := shouldRepairOpenAIResponsesNullToolSchemaType(platform)
+	checkPatterns := shouldSanitizeOpenAIResponsesToolSchemaPatterns(platform)
+	if !checkTypes && !checkPatterns {
+		return body, false, nil
+	}
+	var wantTypes, wantPatterns bool
+	if skipInputEnd > skipInputStart && skipInputEnd <= len(body) {
+		head := body[:skipInputStart]
+		tail := body[skipInputEnd:]
+		if checkTypes {
+			wantTypes = openAIResponsesBodyMayNeedToolParameterRepair(head) ||
+				openAIResponsesBodyMayNeedToolParameterRepair(tail)
+		}
+		if checkPatterns {
+			wantPatterns = openAIResponsesBodyMayContainUnsupportedRegex(head) ||
+				openAIResponsesBodyMayContainUnsupportedRegex(tail)
+		}
+	} else {
+		wantTypes = checkTypes && openAIResponsesBodyMayNeedToolParameterRepair(body)
+		wantPatterns = checkPatterns && openAIResponsesBodyMayContainUnsupportedRegex(body)
+	}
+	if !wantTypes && !wantPatterns {
+		return body, false, nil
+	}
+	options := openAIResponsesToolSchemaOptions{
+		replaceNullParameterTypes:       wantTypes,
+		injectObjectUnionRootObjectType: wantTypes,
+		dropNullRequired:                wantTypes,
+		removeUnsupportedRegexPatterns:  wantPatterns,
+	}
+	next, changed, err := sanitizeOpenAIResponsesToolSchemasWithSkip(body, options, validated, skipInputStart, skipInputEnd)
+	if err != nil {
+		if wantTypes && !wantPatterns {
 			return body, false, fmt.Errorf("sanitize OpenAI Responses tool parameters: %w", err)
 		}
-		if repaired {
-			normalized = next
-			changed = true
-		}
-	}
-	if shouldSanitizeOpenAIResponsesToolSchemaPatterns(platform) {
-		next, sanitized, err := sanitizeOpenAIResponsesToolSchemaPatterns(normalized)
-		if err != nil {
+		if wantPatterns && !wantTypes {
 			return body, false, fmt.Errorf("sanitize OpenAI Responses tool schema patterns: %w", err)
 		}
-		if sanitized {
-			normalized = next
-			changed = true
-		}
+		return body, false, fmt.Errorf("sanitize OpenAI Responses tool schemas: %w", err)
 	}
-	return normalized, changed, nil
+	return next, changed, nil
 }
 
 // sanitizeOpenAIResponsesToolSchemaPatterns removes schema constraints whose
@@ -260,6 +292,11 @@ type openAIResponsesToolSchemaParser struct {
 	options   openAIResponsesToolSchemaOptions
 	edits     []openAIResponsesToolSchemaEdit
 	probeType string
+	// When the caller has already validated the document and proven that the
+	// top-level input array contains no tool-schema fields, jumping straight
+	// over [skipInputStart:skipInputEnd] avoids walking multi-MB history.
+	skipInputStart int
+	skipInputEnd   int
 	// patternPropertiesDrops records, per patternProperties object start byte,
 	// how many unsupported pattern keys were removed. Parents consult it to
 	// decide whether a closed object must be reopened.
@@ -269,13 +306,24 @@ type openAIResponsesToolSchemaParser struct {
 func sanitizeOpenAIResponsesToolSchemas(
 	body []byte, options openAIResponsesToolSchemaOptions,
 ) ([]byte, bool, error) {
+	return sanitizeOpenAIResponsesToolSchemasWithSkip(body, options, false, 0, 0)
+}
+
+func sanitizeOpenAIResponsesToolSchemasWithSkip(
+	body []byte, options openAIResponsesToolSchemaOptions, validated bool, skipInputStart, skipInputEnd int,
+) ([]byte, bool, error) {
 	if len(body) > openAIResponsesToolSchemaMaxBodySize {
 		return body, false, nil
 	}
-	if !utf8.Valid(body) {
+	if !validated && !utf8.Valid(body) {
 		return nil, false, fmt.Errorf("sanitize OpenAI Responses tool schemas: invalid UTF-8")
 	}
-	p := openAIResponsesToolSchemaParser{body: body, options: options}
+	p := openAIResponsesToolSchemaParser{
+		body:           body,
+		options:        options,
+		skipInputStart: skipInputStart,
+		skipInputEnd:   skipInputEnd,
+	}
 	if err := p.parseValue(openAIResponsesToolSchemaDocument, false, 0); err != nil {
 		if errors.Is(err, errOpenAIResponsesToolSchemaLimit) {
 			return body, false, nil
@@ -304,6 +352,10 @@ func (p *openAIResponsesToolSchemaParser) parseValue(
 	p.skipWhitespace()
 	if p.pos >= len(p.body) {
 		return p.syntaxError("expected value")
+	}
+	if context == openAIResponsesToolSchemaInput && p.skipInputEnd > p.skipInputStart && p.pos == p.skipInputStart {
+		p.pos = p.skipInputEnd
+		return nil
 	}
 	if p.body[p.pos] == '{' {
 		switch context {
@@ -909,6 +961,10 @@ func decodeOpenAIResponsesJSONString(raw []byte) (string, error) {
 func decodeOpenAIResponsesJSONStringValue(raw []byte) (string, bool) {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return unsafe.String(unsafe.SliceData(inner), len(inner)), true
 	}
 	decoded, err := decodeOpenAIResponsesJSONString(raw)
 	return decoded, err == nil

@@ -482,12 +482,24 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 	sessionHashBody := body
-	body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
+	mayEscapeChecked := false
+	mayEscape := false
+	getMayEscape := func() bool {
+		if !mayEscapeChecked {
+			mayEscape = service.JSONMayEscapePlainASCII(body)
+			mayEscapeChecked = true
+		}
+		return mayEscape
+	}
+	var nativeV2 bool
+	body, nativeV2, ok = h.normalizeOpenAIResponsesCompactRequestWithV2Escape(c, reqLog, body, getMayEscape)
 	if !ok {
 		return
 	}
+	if len(body) != len(sessionHashBody) {
+		mayEscapeChecked = false
+	}
 	legacyCompact := service.IsOpenAIResponsesCompactPath(c)
-	nativeV2 := isBareOpenAIResponsesPath(c) && isOpenAIRemoteCompactionV2Request(body)
 	if nativeV2 {
 		// 原生 v2 压缩出站前补注 x-codex-beta-features: remote_compaction_v2，
 		// 与真实 Codex 线型一致（网关链剥头后本级负责恢复，#5586）。
@@ -519,7 +531,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
-	ingressBodyChanged := false
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequestWithFields(
 		c, apiKey, body, reqModel,
 		ingressFields.ReasoningEffort, ingressFields.ReasoningEffortTop, ingressFields.OutputConfigEffort,
@@ -528,31 +539,32 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	} else if changed {
 		body = cappedBody
-		ingressBodyChanged = true
+		mayEscapeChecked = false
+		ingressFields = parseOpenAIResponsesIngressFields(body)
 	}
-	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
+	if normalizedBody, changed := normalizeCodexUntrustedContextWithInput(body, ingressFields.Input, getMayEscape); changed {
 		body = normalizedBody
-		ingressBodyChanged = true
+		mayEscapeChecked = false
+		ingressFields = parseOpenAIResponsesIngressFields(body)
 		reqLog.Info("openai.codex_untrusted_context_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
 		)
 	}
-	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
+	if normalizedBody, changed := normalizeCodexAutomationBootstrapWithInput(body, ingressFields.Input, getMayEscape); changed {
 		body = normalizedBody
-		ingressBodyChanged = true
+		mayEscapeChecked = false
+		ingressFields = parseOpenAIResponsesIngressFields(body)
 		reqLog.Info("openai.codex_automation_bootstrap_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
 		)
 	}
-	if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
+	if normalizedBody, changed := normalizeCodexDelegationBootstrapWithInput(body, ingressFields.Input, getMayEscape); changed {
 		body = normalizedBody
-		ingressBodyChanged = true
+		mayEscapeChecked = false
+		ingressFields = parseOpenAIResponsesIngressFields(body)
 		reqLog.Info("openai.codex_delegation_bootstrap_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
 		)
-	}
-	if ingressBodyChanged {
-		ingressFields = parseOpenAIResponsesIngressFields(body)
 	}
 
 	if !ingressFields.StreamValid {
@@ -613,7 +625,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 使用 IsExplicitImageGenerationIntentValidated 排除被动 image_gen namespace 声明。
 	// Codex 在所有请求中被动声明 image_gen namespace，宽泛检测会导致禁了生图的
 	// 分组中所有 Codex 请求被 403（#4447），并误占生图并发槽位。
-	imageIntent := service.IsExplicitImageGenerationIntentValidated("/v1/responses", reqModel, body)
+	imageIntent := service.IsExplicitImageGenerationIntentFromResults("/v1/responses", reqModel, ingressFields.Tools, ingressFields.ToolChoice)
 	if imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
 		return
@@ -649,7 +661,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 
 	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+	if !h.validateFunctionCallOutputRequestWithInput(c, previousResponseID, ingressFields.Input, reqLog) {
 		return
 	}
 
@@ -1241,8 +1253,11 @@ func isBareOpenAIResponsesPath(c *gin.Context) bool {
 }
 
 func isOpenAIRemoteCompactionV2Request(body []byte) bool {
+	if !service.HasCompactionTriggerInInput(body) {
+		return false
+	}
 	stream, valid := parseOpenAICompatibleStream(body)
-	return valid && stream && service.HasCompactionTriggerInInput(body)
+	return valid && stream
 }
 
 // normalizeOpenAIResponsesCompactRequest keeps Codex remote compaction v2 on
@@ -1250,26 +1265,41 @@ func isOpenAIRemoteCompactionV2Request(body []byte) bool {
 // promotion for non-streaming requests.
 // 返回归一化后的 body；ok=false 表示错误响应已写出，调用方应直接 return。
 func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequest(c *gin.Context, reqLog *zap.Logger, body []byte) ([]byte, bool) {
+	normalized, _, ok := h.normalizeOpenAIResponsesCompactRequestWithV2(c, reqLog, body)
+	return normalized, ok
+}
+
+func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequestWithV2(c *gin.Context, reqLog *zap.Logger, body []byte) ([]byte, bool, bool) {
+	return h.normalizeOpenAIResponsesCompactRequestWithV2Escape(c, reqLog, body, nil)
+}
+
+func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequestWithV2Escape(c *gin.Context, reqLog *zap.Logger, body []byte, mayEscape func() bool) ([]byte, bool, bool) {
 	isCompactRequest := isOpenAILegacyCompactPath(c)
-	if !isCompactRequest && isBareOpenAIResponsesPath(c) && service.HasCompactionTriggerInInput(body) {
-		if normalized, changed, err := service.NormalizeCompactionTriggerInputOrder(body); err != nil {
-			reqLog.Warn("codex.remote_compact.trigger_order_normalization_failed", zap.Error(err))
-		} else if changed {
-			body = normalized
+	if !isCompactRequest && isBareOpenAIResponsesPath(c) {
+		mayHaveTrigger := bytes.Contains(body, []byte("_tri")) && bytes.Contains(body, []byte("compaction_trigger"))
+		if !mayHaveTrigger && mayEscape != nil {
+			mayHaveTrigger = mayEscape()
 		}
-		if isOpenAIRemoteCompactionV2Request(body) {
-			return body, true
+		if (mayHaveTrigger || mayEscape == nil) && service.HasCompactionTriggerInInput(body) {
+			if normalized, changed, err := service.NormalizeCompactionTriggerInputOrder(body); err != nil {
+				reqLog.Warn("codex.remote_compact.trigger_order_normalization_failed", zap.Error(err))
+			} else if changed {
+				body = normalized
+			}
+			if stream, valid := parseOpenAICompatibleStream(body); valid && stream {
+				return body, true, true
+			}
+			c.Request.URL.Path = strings.TrimRight(c.Request.URL.Path, "/") + "/compact"
+			isCompactRequest = true
+			clientStream := gjson.GetBytes(body, "stream").Bool()
+			if clientStream {
+				service.MarkOpenAICompactClientStream(c)
+			}
+			reqLog.Info("codex.remote_compact.detected_body_signal", zap.Bool("client_stream", clientStream))
 		}
-		c.Request.URL.Path = strings.TrimRight(c.Request.URL.Path, "/") + "/compact"
-		isCompactRequest = true
-		clientStream := gjson.GetBytes(body, "stream").Bool()
-		if clientStream {
-			service.MarkOpenAICompactClientStream(c)
-		}
-		reqLog.Info("codex.remote_compact.detected_body_signal", zap.Bool("client_stream", clientStream))
 	}
 	if !isCompactRequest {
-		return body, true
+		return body, false, true
 	}
 	if compactSeed := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); compactSeed != "" {
 		c.Set(service.OpenAICompactSessionSeedKeyForTest(), compactSeed)
@@ -1277,12 +1307,12 @@ func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequest(c *gin.Con
 	normalizedCompactBody, normalizedCompact, compactErr := service.NormalizeOpenAICompactRequestBodyForTest(body)
 	if compactErr != nil {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to normalize compact request body")
-		return nil, false
+		return nil, false, false
 	}
 	if normalizedCompact {
 		body = normalizedCompactBody
 	}
-	return body, true
+	return body, false, true
 }
 
 func (h *OpenAIGatewayHandler) logOpenAIRemoteCompactOutcome(c *gin.Context, startedAt time.Time) {
@@ -1954,33 +1984,36 @@ type openAIResponsesIngressFields struct {
 	ReasoningEffort    string
 	ReasoningEffortTop string
 	OutputConfigEffort string
+	Input              gjson.Result
+	Tools              gjson.Result
+	ToolChoice         gjson.Result
 }
 
 // parseOpenAIResponsesIngressFields 单次只读扫描 /v1/responses 顶层入口字段，
-// 提取出的字符串全部 clone 断开对原始请求体的引用；ServiceTier 仅在本次同步校验期间使用。
+// 提取出的字符串全部 clone 断开对原始请求体的引用；ServiceTier/Input/Tools/ToolChoice 仅在本次同步校验期间使用。
 func parseOpenAIResponsesIngressFields(body []byte) openAIResponsesIngressFields {
 	fields := openAIResponsesIngressFields{StreamValid: true}
 	if len(body) == 0 {
 		return fields
 	}
-	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
-	if !root.IsObject() {
-		return fields
-	}
 	const (
-		seenModel uint8 = 1 << iota
+		seenModel uint16 = 1 << iota
 		seenStream
 		seenServiceTier
 		seenPrevRespID
 		seenReasoning
 		seenReasoningTop
 		seenOutputConfig
+		seenInput
+		seenTools
+		seenToolChoice
 		seenAll = seenModel | seenStream | seenServiceTier | seenPrevRespID |
-			seenReasoning | seenReasoningTop | seenOutputConfig
+			seenReasoning | seenReasoningTop | seenOutputConfig |
+			seenInput | seenTools | seenToolChoice
 	)
-	var seen uint8
-	root.ForEach(func(key, value gjson.Result) bool {
-		switch key.Str {
+	var seen uint16
+	apply := func(key string, value gjson.Result) bool {
+		switch key {
 		case "model":
 			if seen&seenModel == 0 {
 				seen |= seenModel
@@ -2027,8 +2060,60 @@ func parseOpenAIResponsesIngressFields(body []byte) openAIResponsesIngressFields
 					fields.OutputConfigEffort = strings.Clone(strings.TrimSpace(effort.String()))
 				}
 			}
+		case "input":
+			if seen&seenInput == 0 {
+				seen |= seenInput
+				fields.Input = value
+			}
+		case "tools":
+			if seen&seenTools == 0 {
+				seen |= seenTools
+				fields.Tools = value
+			}
+		case "tool_choice":
+			if seen&seenToolChoice == 0 {
+				seen |= seenToolChoice
+				fields.ToolChoice = value
+			}
 		}
 		return seen != seenAll
+	}
+
+	swarOK := service.WalkOpenAIJSONObjectFieldsSWAR(body, func(key string, valStart, valEnd int) bool {
+		switch key {
+		case "input", "tools", "tool_choice":
+			var val gjson.Result
+			if valEnd > valStart && (body[valStart] == '[' || body[valStart] == '{') {
+				val = gjson.Result{
+					Type:  gjson.JSON,
+					Raw:   unsafe.String(unsafe.SliceData(body[valStart:valEnd]), valEnd-valStart),
+					Index: valStart,
+				}
+			} else {
+				val = gjson.Parse(unsafe.String(unsafe.SliceData(body[valStart:valEnd]), valEnd-valStart))
+				val.Index = valStart
+			}
+			return apply(key, val)
+		case "model", "stream", "service_tier", "previous_response_id",
+			"reasoning", "reasoning_effort", "output_config":
+			val := gjson.Parse(unsafe.String(unsafe.SliceData(body[valStart:valEnd]), valEnd-valStart))
+			val.Index = valStart
+			return apply(key, val)
+		}
+		return true
+	})
+	if swarOK {
+		return fields
+	}
+
+	fields = openAIResponsesIngressFields{StreamValid: true}
+	seen = 0
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
+	if !root.IsObject() {
+		return fields
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
+		return apply(key.Str, value)
 	})
 	return fields
 }
@@ -2037,17 +2122,36 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 	if !bytes.Contains(body, []byte("function_call_output")) && !service.JSONMayEscapePlainASCII(body) {
 		return true
 	}
-	if !gjson.GetBytes(body, `input.#(type=="function_call_output")`).Exists() {
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
+	var input gjson.Result
+	var previousResponseID string
+	var seenInput, seenPrev bool
+	if root.IsObject() {
+		root.ForEach(func(key, value gjson.Result) bool {
+			switch key.Str {
+			case "input":
+				if !seenInput {
+					input = value
+					seenInput = true
+				}
+			case "previous_response_id":
+				if !seenPrev {
+					previousResponseID = strings.TrimSpace(value.String())
+					seenPrev = true
+				}
+			}
+			return !seenInput || !seenPrev
+		})
+	}
+	return h.validateFunctionCallOutputRequestWithInput(c, previousResponseID, input, reqLog)
+}
+
+func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequestWithInput(c *gin.Context, previousResponseID string, input gjson.Result, reqLog *zap.Logger) bool {
+	if previousResponseID != "" || !input.IsArray() {
 		return true
 	}
-
-	validation := service.ValidateFunctionCallOutputContextBytes(body)
-	if !validation.HasFunctionCallOutput {
-		return true
-	}
-
-	previousResponseID := gjson.GetBytes(body, "previous_response_id").String()
-	if strings.TrimSpace(previousResponseID) != "" || validation.HasToolCallContext {
+	validation, hasExactFunctionCallOutput := service.ValidateFunctionCallOutputContextInput(input)
+	if !validation.HasFunctionCallOutput || validation.HasToolCallContext || !hasExactFunctionCallOutput {
 		return true
 	}
 
@@ -2079,6 +2183,19 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
 }
 
+func normalizeCodexDelegationBootstrapWithInput(body []byte, input gjson.Result, mayEscape func() bool) ([]byte, bool) {
+	if input.IsArray() {
+		inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+		if !bytes.Contains(inputBytes, []byte("_thr")) && !mayEscape() {
+			return body, false
+		}
+	}
+	if !mayContainCodexCallOutputCandidateWithInput(body, input, mayEscape, "create_thread", "send_message_to_thread") {
+		return body, false
+	}
+	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
+}
+
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
 	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
 		return body, false
@@ -2086,6 +2203,19 @@ func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
 	// 定时任务复用已有长对话时，会在历史调用上下文之后追加 automation_update heartbeat，
 	// 也可能携带 previous_response_id；它仍是客户端注入的触发消息而非历史工具调用的结果，
 	// 因此允许它与可明确配对的历史上下文共存。
+	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
+}
+
+func normalizeCodexAutomationBootstrapWithInput(body []byte, input gjson.Result, mayEscape func() bool) ([]byte, bool) {
+	if input.IsArray() {
+		inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+		if !bytes.Contains(inputBytes, []byte("_upd")) && !mayEscape() {
+			return body, false
+		}
+	}
+	if !mayContainCodexCallOutputCandidateWithInput(body, input, mayEscape, "automation_update") {
+		return body, false
+	}
 	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
 }
 
@@ -2102,7 +2232,35 @@ func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
 // members, and without duplicates the scan reads the same values as the
 // decoder.
 func mayContainCodexCallOutputCandidate(body []byte, toolNames ...string) bool {
-	if !service.JSONMayEscapePlainASCII(body) && !containsCodexCallOutputLiterals(body, toolNames) {
+	if !containsCodexCallOutputLiterals(body, toolNames) && !service.JSONMayEscapePlainASCII(body) {
+		return false
+	}
+	return service.ResponsesInputHasFunctionCallOutputNamed(body, toolNames...)
+}
+
+func mayContainCodexCallOutputCandidateWithInput(body []byte, input gjson.Result, mayEscape func() bool, toolNames ...string) bool {
+	if input.IsArray() {
+		inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+		if !containsCodexCallOutputLiterals(inputBytes, toolNames) && !mayEscape() {
+			return false
+		}
+		found := false
+		input.ForEach(func(_, item gjson.Result) bool {
+			if !item.IsObject() || item.Get("type").String() != "function_call_output" {
+				return true
+			}
+			name := item.Get("name").String()
+			for _, prefix := range toolNames {
+				if strings.HasPrefix(name, prefix) {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+		return found
+	}
+	if !mayEscape() {
 		return false
 	}
 	return service.ResponsesInputHasFunctionCallOutputNamed(body, toolNames...)

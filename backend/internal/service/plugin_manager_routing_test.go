@@ -133,3 +133,53 @@ func TestPluginManagerStatusReportsNotRunningWithoutRuntime(t *testing.T) {
 	assert.Equal(t, "插件未运行", resp.Message)
 	assert.Empty(t, resp.StatusJson)
 }
+
+type codexUnencodedRoutingUpstream struct {
+	pluginRoutingHTTPUpstream
+	request *http.Request
+}
+
+func (u *codexUnencodedRoutingUpstream) Do(req *http.Request, proxyURL string, accountID int64, concurrency int) (*http.Response, error) {
+	u.request = req
+	return u.pluginRoutingHTTPUpstream.Do(req, proxyURL, accountID, concurrency)
+}
+
+// A stale upstream-only extra field must not pre-encode direct Codex requests
+// or change whether an existing plugin binding owns the request.
+func TestOpenAIGatewayCodexCompressionRemainsOwnedByForkTransport(t *testing.T) {
+	const body = `{"input":"keep this replayable","stream":true}`
+	acc := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+		Extra: map[string]any{"codex_request_compression": true}}
+	newRequest := func() *http.Request {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, chatgptCodexURL, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+	upstream := &codexUnencodedRoutingUpstream{}
+	manager := &PluginManager{}
+	svc := &OpenAIGatewayService{pluginManager: manager, httpUpstream: upstream}
+	resp, err := svc.doOpenAIUpstream(newRequest(), "", acc)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.NotNil(t, upstream.request)
+	require.Empty(t, upstream.request.Header.Get("Content-Encoding"))
+	getBody := upstream.request.GetBody
+	require.NotNil(t, getBody)
+	replay, err := getBody()
+	require.NoError(t, err)
+	got, err := io.ReadAll(replay)
+	require.NoError(t, err)
+	require.NoError(t, replay.Close())
+	require.Equal(t, body, string(got))
+	require.Equal(t, 1, upstream.doCalls)
+
+	manager.route.Store(&pluginRoute{pluginID: 1, rolloutPercent: 100, unavailable: "fixture unavailable"})
+	req := newRequest()
+	resp, err = svc.doOpenAIUpstream(req, "", acc)
+	require.Error(t, err)
+	require.Nil(t, resp)
+	require.Equal(t, 1, upstream.doCalls, "plugin-owned request must not escape to direct transport")
+	require.Empty(t, req.Header.Get("Content-Encoding"))
+}

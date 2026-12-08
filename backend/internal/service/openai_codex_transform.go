@@ -2155,7 +2155,10 @@ func applyCodexOAuthTransformRawFastPath(in codexOAuthRawFastPathInput) (codexOA
 
 	// Apply pre-543 patches (model, instructions, reasoning.effort) in memory.
 	for _, p := range in.Patches {
-		strVal := p.value.(string)
+		strVal, ok := p.value.(string)
+		if !ok {
+			return out, nil
+		}
 		switch p.path {
 		case "model", "instructions":
 			encoded, err := marshalOpenAIUpstreamJSON(strVal)

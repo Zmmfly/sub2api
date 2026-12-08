@@ -169,24 +169,23 @@ func TestReadRequestBodyWithPrealloc_RespectsIdentityEncoding(t *testing.T) {
 	}
 }
 func buildRealisticLenientJSONBenchPayload(targetBytes int, withControlByte bool) []byte {
-	var b bytes.Buffer
-	b.Grow(targetBytes + 4096)
-	b.WriteString(`{"model":"gpt-5.4","instructions":"You are Codex, a coding assistant.","input":[`)
+	buf := make([]byte, 0, targetBytes+4096)
+	buf = append(buf, `{"model":"gpt-5.4","instructions":"You are Codex, a coding assistant.","input":[`...)
 	chunk := `{"type":"function_call_output","call_id":"call_0001","output":"package main\n\nimport \"fmt\"\n\nfunc main() {\n\t// Realistic Go source code with quotes, escapes \\n, and UTF-8 中文注释\n\tfmt.Println(\"hello world\", nil)\n}\n` + strings.Repeat("func process(x int) int { return x*2 + 1 } // padding line with symbols: (){}[]\\n", 40) + `"}`
-	for i := 0; b.Len() < targetBytes; i++ {
+	for i := 0; len(buf) < targetBytes; i++ {
 		if i > 0 {
-			b.WriteByte(',')
+			buf = append(buf, ',')
 		}
 		if withControlByte && i == 10 {
-			b.WriteString(`{"type":"message","role":"user","content":"line1`)
-			b.WriteByte('\n')
-			b.WriteString(`line2"}`)
+			buf = append(buf, `{"type":"message","role":"user","content":"line1`...)
+			buf = append(buf, '\n')
+			buf = append(buf, `line2"}`...)
 			continue
 		}
-		b.WriteString(chunk)
+		buf = append(buf, chunk...)
 	}
-	b.WriteString(`],"stream":true,"store":false}`)
-	return b.Bytes()
+	buf = append(buf, `],"stream":true,"store":false}`...)
+	return buf
 }
 
 func TestNormalizeLenientJSONRequestBody_SWAREdgeCases(t *testing.T) {

@@ -3,7 +3,6 @@
 package handler
 
 import (
-	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,29 +15,28 @@ import (
 )
 
 func buildRealisticCodexResponsesPayloadForHandlerBench(targetBytes int) []byte {
-	var b bytes.Buffer
-	b.Grow(targetBytes + 8192)
-	b.WriteString(`{"model":"gpt-5.4","instructions":"You are Codex, an expert software engineering agent. Follow repository conventions carefully.","input":[`)
-	b.WriteString(`{"type":"message","role":"developer","content":[{"type":"input_text","text":"Environment: Linux x86_64. Always inspect files before editing."}]}`)
-	b.WriteString(`,{"type":"message","role":"user","content":[{"type":"input_text","text":"Investigate the performance bottleneck in our Go HTTP gateway."}]}`)
+	buf := make([]byte, 0, targetBytes+8192)
+	buf = append(buf, `{"model":"gpt-5.4","instructions":"You are Codex, an expert software engineering agent. Follow repository conventions carefully.","input":[`...)
+	buf = append(buf, `{"type":"message","role":"developer","content":[{"type":"input_text","text":"Environment: Linux x86_64. Always inspect files before editing."}]}`...)
+	buf = append(buf, `,{"type":"message","role":"user","content":[{"type":"input_text","text":"Investigate the performance bottleneck in our Go HTTP gateway."}]}`...)
 	codeSample := strings.Repeat(`// Realistic source file content containing null, oneOf, agent, messages, prompt, and escapes \\n\nfunc handle(req *Request) error { if req == nil { return nil }; return process(req) }\n`, 35)
-	for turn := 0; b.Len() < targetBytes; turn++ {
+	for turn := 0; len(buf) < targetBytes; turn++ {
 		callID := fmt.Sprintf("fc_turn_%04d", turn)
-		b.WriteString(fmt.Sprintf(`,{"type":"reasoning","id":"rs_turn_%04d","summary":[{"type":"summary_text","text":"Inspecting module %d"}],"encrypted_content":"gAAAAABn%s"}`, turn, turn, strings.Repeat("AbCdEf0123456789", 24)))
-		b.WriteString(fmt.Sprintf(`,{"type":"function_call","id":"%s","call_id":"%s","name":"exec_command","arguments":"{\"cmd\":\"sed -n '1,120p' file_%d.go\"}"}`, callID, callID, turn))
-		b.WriteString(fmt.Sprintf(`,{"type":"function_call_output","call_id":"%s","output":"%s"}`, callID, codeSample))
-		b.WriteString(fmt.Sprintf(`,{"type":"message","id":"msg_turn_%04d","role":"assistant","content":[{"type":"output_text","text":"Reviewed file_%d.go and noted allocation patterns."}]}`, turn, turn))
+		buf = fmt.Appendf(buf, `,{"type":"reasoning","id":"rs_turn_%04d","summary":[{"type":"summary_text","text":"Inspecting module %d"}],"encrypted_content":"gAAAAABn%s"}`, turn, turn, strings.Repeat("AbCdEf0123456789", 24))
+		buf = fmt.Appendf(buf, `,{"type":"function_call","id":"%s","call_id":"%s","name":"exec_command","arguments":"{\"cmd\":\"sed -n '1,120p' file_%d.go\"}"}`, callID, callID, turn)
+		buf = fmt.Appendf(buf, `,{"type":"function_call_output","call_id":"%s","output":"%s"}`, callID, codeSample)
+		buf = fmt.Appendf(buf, `,{"type":"message","id":"msg_turn_%04d","role":"assistant","content":[{"type":"output_text","text":"Reviewed file_%d.go and noted allocation patterns."}]}`, turn, turn)
 	}
-	b.WriteString(`],"tools":[`)
+	buf = append(buf, `],"tools":[`...)
 	for i := 0; i < 12; i++ {
 		if i > 0 {
-			b.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		b.WriteString(fmt.Sprintf(`{"type":"function","name":"tool_%d","description":"Executes workspace action %d (supports pipes).","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer"}},"required":["cmd"]}}`, i, i))
+		buf = fmt.Appendf(buf, `{"type":"function","name":"tool_%d","description":"Executes workspace action %d (supports pipes).","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer"}},"required":["cmd"]}}`, i, i)
 	}
-	b.WriteString(`,{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen","description":"Generate image","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}]}]`)
-	b.WriteString(`,"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"auto"},"store":false,"stream":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"sess_0196f1a2-3b4c-7d8e-9f0a-1b2c3d4e5f6a"}`)
-	return b.Bytes()
+	buf = append(buf, `,{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen","description":"Generate image","parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}]}]`...)
+	buf = append(buf, `,"tool_choice":"auto","parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"auto"},"store":false,"stream":true,"include":["reasoning.encrypted_content"],"prompt_cache_key":"sess_0196f1a2-3b4c-7d8e-9f0a-1b2c3d4e5f6a"}`...)
+	return buf
 }
 
 func benchmarkOpenAIResponsesHandlerIngress(b *testing.B, targetBytes int) {

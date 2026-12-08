@@ -558,9 +558,10 @@ func acquireCompressorWithLevels(dst io.Writer, encoding string, levels compress
 		if level >= brotli.BestSpeed && level <= brotli.BestCompression {
 			pool := &brotliWriterPools[level-brotli.BestSpeed]
 			if pooled := pool.Get(); pooled != nil {
-				bw := pooled.(*brotli.Writer)
-				bw.Reset(dst)
-				return bw, pool, nil
+				if bw, ok := pooled.(*brotli.Writer); ok {
+					bw.Reset(dst)
+					return bw, pool, nil
+				}
 			}
 			return brotli.NewWriterOptions(dst, brotli.WriterOptions{
 				Quality: level,
@@ -576,9 +577,10 @@ func acquireCompressorWithLevels(dst io.Writer, encoding string, levels compress
 		if level >= gzip.HuffmanOnly && level <= gzip.BestCompression {
 			pool := &gzipWriterPools[level-gzip.HuffmanOnly]
 			if pooled := pool.Get(); pooled != nil {
-				zw := pooled.(*gzip.Writer)
-				zw.Reset(dst)
-				return zw, pool, nil
+				if zw, ok := pooled.(*gzip.Writer); ok {
+					zw.Reset(dst)
+					return zw, pool, nil
+				}
 			}
 			zw, err := gzip.NewWriterLevel(dst, level)
 			return zw, pool, err
@@ -590,9 +592,10 @@ func acquireCompressorWithLevels(dst io.Writer, encoding string, levels compress
 		if level >= zlib.HuffmanOnly && level <= zlib.BestCompression {
 			pool := &zlibWriterPools[level-zlib.HuffmanOnly]
 			if pooled := pool.Get(); pooled != nil {
-				zw := pooled.(*zlib.Writer)
-				zw.Reset(dst)
-				return zw, pool, nil
+				if zw, ok := pooled.(*zlib.Writer); ok {
+					zw.Reset(dst)
+					return zw, pool, nil
+				}
 			}
 			zw, err := zlib.NewWriterLevel(dst, level)
 			return zw, pool, err

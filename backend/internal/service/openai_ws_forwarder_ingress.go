@@ -614,6 +614,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				preferredConnID = connID
 			}
 		}
+		if strings.HasPrefix(preferredConnID, "oa_ws_") && !strings.HasPrefix(preferredConnID, fmt.Sprintf("oa_ws_%d_", account.ID)) {
+			preferredConnID = ""
+		}
 	}
 	refreshIngressRouteState(firstPayload)
 
@@ -1590,7 +1593,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	turn := 1
 	defer func() {
 		var failoverErr *UpstreamFailoverError
-		if turn > 1 && errors.As(returnErr, &failoverErr) {
+		var currentTurnFailover *openAIWSCurrentTurnFailoverError
+		if turn > 1 && errors.As(returnErr, &failoverErr) && !errors.As(returnErr, &currentTurnFailover) {
 			// Native ingress does not retain a complete conversation for account
 			// migration. A nil current-turn payload makes the handler close the
 			// client connection instead of replaying its original first message.
@@ -1696,16 +1700,105 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		skipBeforeTurn = true
 		return true
 	}
-	retryIngressTurn := func(relayErr error, turn int, connID string) bool {
+	tryStrictAffinityFullInputRecovery := func(
+		connID string,
+		logEvent string,
+		skipLogEvent string,
+		currentPrevID string,
+		replayComplete bool,
+		hasFCOutput bool,
+	) (recovered bool, hasReplayToolContext bool) {
+		// 携带 function_call_output 的请求不能丢弃 previous_response_id：
+		// 上游 API 需要 response chain 来匹配 tool_result 与之前的 tool_use，
+		// 除非 replay input 已经包含与每个 tool_result 匹配的 tool_use 上下文。
+		hasReplayToolContext = hasFCOutput &&
+			currentTurnReplayInputExists &&
+			openAIWSRawItemsHaveToolCallContextForOutputs(currentTurnReplayInput)
+		if turnPrevRecoveryTried || currentPrevID == "" || !replayComplete || (hasFCOutput && !hasReplayToolContext) {
+			return false, hasReplayToolContext
+		}
+		updatedPayload, removed, dropErr := dropPreviousResponseIDFromRawPayload(currentPayload)
+		if dropErr != nil || !removed {
+			reason := "not_removed"
+			if dropErr != nil {
+				reason = "drop_error"
+			}
+			logOpenAIWSModeInfo(
+				"%s account_id=%d turn=%d conn_id=%s reason=%s previous_response_id=%s",
+				skipLogEvent,
+				account.ID,
+				turn,
+				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				normalizeOpenAIWSLogValue(reason),
+				truncateOpenAIWSLogValue(currentPrevID, openAIWSIDValueMaxLen),
+			)
+			return false, hasReplayToolContext
+		}
+		updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
+			updatedPayload,
+			currentTurnReplayInput,
+			currentTurnReplayInputExists,
+		)
+		if setInputErr != nil {
+			logOpenAIWSModeInfo(
+				"%s account_id=%d turn=%d conn_id=%s reason=set_full_input_error previous_response_id=%s cause=%s",
+				skipLogEvent,
+				account.ID,
+				turn,
+				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				truncateOpenAIWSLogValue(currentPrevID, openAIWSIDValueMaxLen),
+				truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
+			)
+			return false, hasReplayToolContext
+		}
+		logOpenAIWSModeInfo(
+			"%s account_id=%d turn=%d conn_id=%s action=drop_previous_response_id_retry previous_response_id=%s has_function_call_output=%v has_replay_tool_context=%v",
+			logEvent,
+			account.ID,
+			turn,
+			truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+			truncateOpenAIWSLogValue(currentPrevID, openAIWSIDValueMaxLen),
+			hasFCOutput,
+			hasReplayToolContext,
+		)
+		turnPrevRecoveryTried = true
+		currentPayload = updatedWithInput
+		currentPayloadBytes = len(updatedWithInput)
+		resetSessionLease(true)
+		skipBeforeTurn = true
+		return true, hasReplayToolContext
+	}
+	wrapAcquireUpstreamError := func(msg string, acquireErr error) error {
+		if errors.Is(acquireErr, errOpenAIWSSessionPreempted) {
+			return acquireErr
+		}
+		return wrapOpenAIWSIngressTurnError("acquire_upstream", fmt.Errorf("%s: %w", msg, acquireErr), false)
+	}
+	retryIngressTurn := func(relayErr error, turn int, connID string, currentPrevID string, replayComplete bool, hasFCOutput bool) bool {
 		if !isOpenAIWSIngressTurnRetryable(relayErr) || turnRetry >= 1 {
 			return false
 		}
 		if isStrictAffinityTurn(currentPayload) {
+			recovered, hasReplayToolContext := tryStrictAffinityFullInputRecovery(
+				connID,
+				"ingress_ws_turn_retry_strict_recovery",
+				"ingress_ws_turn_retry_strict_recovery_skip",
+				currentPrevID,
+				replayComplete,
+				hasFCOutput,
+			)
+			if recovered {
+				turnRetry++
+				return true
+			}
 			logOpenAIWSModeInfo(
-				"ingress_ws_turn_retry_skip account_id=%d turn=%d conn_id=%s reason=strict_affinity",
+				"ingress_ws_turn_retry_skip account_id=%d turn=%d conn_id=%s reason=strict_affinity replay_complete=%v has_function_call_output=%v has_replay_tool_context=%v",
 				account.ID,
 				turn,
 				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				replayComplete,
+				hasFCOutput,
+				hasReplayToolContext,
 			)
 			return false
 		}
@@ -1949,9 +2042,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		forcePreferredConn := isStrictAffinityTurn(currentPayload)
 		if sessionLease == nil {
-			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, turnRetry > 0)
+			forceNewConnByStoreDisabled := turn == 1 &&
+				storeDisabled &&
+				currentPreviousResponseID == "" &&
+				preferredConnID == "" &&
+				shouldForceNewConnOnStoreDisabled(storeDisabledConnMode, "")
+			acquiredLease, acquireErr := acquireTurnLease(
+				turn,
+				preferredConnID,
+				forcePreferredConn,
+				turnRetry > 0 || turnPrevRecoveryTried || forceNewConnByStoreDisabled,
+			)
 			if acquireErr != nil {
-				return fmt.Errorf("acquire upstream websocket: %w", acquireErr)
+				return wrapAcquireUpstreamError("acquire upstream websocket", acquireErr)
 			}
 			sessionLease = acquiredLease
 			sessionConnID = strings.TrimSpace(sessionLease.ConnID())
@@ -1973,7 +2076,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			resetSessionLease(true)
 			acquiredLease, acquireErr := acquireTurnLease(turn, "", false, true)
 			if acquireErr != nil {
-				return fmt.Errorf("acquire upstream websocket for web search activation: %w", acquireErr)
+				return wrapAcquireUpstreamError("acquire upstream websocket for web search activation", acquireErr)
 			}
 			sessionLease = acquiredLease
 			sessionConnID = strings.TrimSpace(sessionLease.ConnID())
@@ -1999,63 +2102,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					truncateOpenAIWSLogValue(pingErr.Error(), openAIWSLogValueMaxLen),
 				)
 				if forcePreferredConn {
-					// 携带 function_call_output 的请求不能丢弃 previous_response_id：
-					// 上游 API 需要 response chain 来匹配 tool_result 与之前的 tool_use，
-					// 除非 replay input 已经包含与每个 tool_result 匹配的 tool_use 上下文。
-					hasFCOutput := hasFunctionCallOutput
-					hasReplayToolContext := hasFCOutput &&
-						currentTurnReplayInputExists &&
-						openAIWSRawItemsHaveToolCallContextForOutputs(currentTurnReplayInput)
-					if !turnPrevRecoveryTried && currentPreviousResponseID != "" && currentTurnReplayInputComplete && (!hasFCOutput || hasReplayToolContext) {
-						updatedPayload, removed, dropErr := dropPreviousResponseIDFromRawPayload(currentPayload)
-						if dropErr != nil || !removed {
-							reason := "not_removed"
-							if dropErr != nil {
-								reason = "drop_error"
-							}
-							logOpenAIWSModeInfo(
-								"ingress_ws_preflight_ping_recovery_skip account_id=%d turn=%d conn_id=%s reason=%s previous_response_id=%s",
-								account.ID,
-								turn,
-								truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-								normalizeOpenAIWSLogValue(reason),
-								truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							)
-						} else {
-							updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
-								updatedPayload,
-								currentTurnReplayInput,
-								currentTurnReplayInputExists,
-							)
-							if setInputErr != nil {
-								logOpenAIWSModeInfo(
-									"ingress_ws_preflight_ping_recovery_skip account_id=%d turn=%d conn_id=%s reason=set_full_input_error previous_response_id=%s cause=%s",
-									account.ID,
-									turn,
-									truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
-								)
-							} else {
-								logOpenAIWSModeInfo(
-									"ingress_ws_preflight_ping_recovery account_id=%d turn=%d conn_id=%s action=drop_previous_response_id_retry previous_response_id=%s has_function_call_output=%v has_replay_tool_context=%v",
-									account.ID,
-									turn,
-									truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-									hasFCOutput,
-									hasReplayToolContext,
-								)
-								turnPrevRecoveryTried = true
-								currentPayload = updatedWithInput
-								currentPayloadBytes = len(updatedWithInput)
-								resetSessionLease(true)
-								skipBeforeTurn = true
-								continue
-							}
-						}
+					recovered, hasReplayToolContext := tryStrictAffinityFullInputRecovery(
+						sessionConnID,
+						"ingress_ws_preflight_ping_recovery",
+						"ingress_ws_preflight_ping_recovery_skip",
+						currentPreviousResponseID,
+						currentTurnReplayInputComplete,
+						hasFunctionCallOutput,
+					)
+					if recovered {
+						currentPreviousResponseID = ""
+						continue
 					}
-					if hasFCOutput && currentPreviousResponseID != "" {
+					if hasFunctionCallOutput && currentPreviousResponseID != "" {
 						reason := "function_call_output_missing_replay_context"
 						if hasReplayToolContext {
 							reason = "function_call_output_replay_not_applied"
@@ -2079,9 +2138,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				resetSessionLease(true)
 
-				acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, false)
+				acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, true)
 				if acquireErr != nil {
-					return fmt.Errorf("acquire upstream websocket after preflight ping fail: %w", acquireErr)
+					return wrapAcquireUpstreamError("acquire upstream websocket after preflight ping fail", acquireErr)
 				}
 				sessionLease = acquiredLease
 				sessionConnID = strings.TrimSpace(sessionLease.ConnID())
@@ -2135,12 +2194,39 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if recoverIngressPrevResponseNotFound(relayErr, turn, connID, currentTurnReplayInputComplete) {
 				continue
 			}
-			if retryIngressTurn(relayErr, turn, connID) {
+			if retryIngressTurn(relayErr, turn, connID, currentPreviousResponseID, currentTurnReplayInputComplete, hasFunctionCallOutput) {
 				continue
 			}
 			finalErr := relayErr
-			if unwrapped := errors.Unwrap(relayErr); unwrapped != nil {
-				finalErr = unwrapped
+			if isOpenAIWSIngressTurnRetryable(relayErr) && turnRetry >= 1 {
+				if turn == 1 && currentPreviousResponseID == "" {
+					logOpenAIWSModeInfo(
+						"ingress_ws_turn_transport_failover account_id=%d turn=%d conn_id=%s reason=%s",
+						account.ID,
+						turn,
+						truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+						truncateOpenAIWSLogValue(openAIWSIngressTurnRetryReason(relayErr), openAIWSLogValueMaxLen),
+					)
+					finalErr = newOpenAIWSTransportFailoverError(relayErr)
+				} else if turn > 1 && currentTurnReplayInputComplete {
+					retryPayload, retrySafe, retryPayloadErr := buildOpenAIWSCurrentTurnRetryPayload(
+						currentClientPayload,
+						currentTurnReplayInput,
+						currentTurnReplayInputExists,
+						currentOriginalModel,
+					)
+					if retryPayloadErr == nil && retrySafe && len(retryPayload) > 0 {
+						logOpenAIWSModeInfo(
+							"ingress_ws_turn_transport_failover account_id=%d turn=%d conn_id=%s reason=%s retry_payload_bytes=%d",
+							account.ID,
+							turn,
+							truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+							truncateOpenAIWSLogValue(openAIWSIngressTurnRetryReason(relayErr), openAIWSLogValueMaxLen),
+							len(retryPayload),
+						)
+						finalErr = newOpenAIWSCurrentTurnFailoverError(newOpenAIWSTransportFailoverError(relayErr), retryPayload)
+					}
+				}
 			}
 			if hooks != nil && hooks.AfterTurn != nil {
 				hooks.AfterTurn(turn, nil, finalErr)

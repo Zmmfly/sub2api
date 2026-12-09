@@ -120,14 +120,19 @@ func openAIWSIngressEndedByClient(err error) bool {
 	if err == nil {
 		return true
 	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	// An upstream WebSocket close — even StatusNormalClosure (1000) — is an
+	// upstream disconnect, never a healthy client-initiated shutdown.
+	if service.IsOpenAIWSUpstreamError(err) {
+		return false
+	}
 	var closeErr *service.OpenAIWSClientCloseError
 	if errors.As(err, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
 		return true
 	}
-	if coderws.CloseStatus(err) == coderws.StatusNormalClosure {
-		return true
-	}
-	return errors.Is(err, context.Canceled)
+	return coderws.CloseStatus(err) == coderws.StatusNormalClosure
 }
 
 func openAIWSTurnBillingModel(result *service.OpenAIForwardResult, mapping service.ChannelMappingResult, requestedModel, upstreamModel string) string {

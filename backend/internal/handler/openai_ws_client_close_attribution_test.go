@@ -4,11 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // issue #6105：入站 Responses WebSocket 的正常结束会被记成账号故障。
@@ -146,4 +159,436 @@ func TestOpenAIWSIngressEndedByClient_MatchesCloseCodeReportedInLog(t *testing.T
 			}
 		})
 	}
+}
+
+func TestOpenAIWSIngressEndedByClient_UpstreamNormalClosureIsNotClientClose(t *testing.T) {
+	normalClose := coderws.CloseError{Code: coderws.StatusNormalClosure, Reason: ""}
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "read_upstream",
+			err:  service.WrapOpenAIWSUpstreamError("read_upstream", fmt.Errorf("read upstream websocket event: %w", normalClose), false),
+		},
+		{
+			name: "read_upstream_after_event",
+			err:  service.WrapOpenAIWSUpstreamError("read_upstream_after_event", fmt.Errorf("read upstream websocket event: %w", normalClose), false),
+		},
+		{
+			name: "write_upstream",
+			err:  service.WrapOpenAIWSUpstreamError("write_upstream", fmt.Errorf("write upstream websocket request: %w", normalClose), false),
+		},
+		{
+			name: "acquire_upstream",
+			err:  service.WrapOpenAIWSUpstreamError("acquire_upstream", fmt.Errorf("acquire upstream websocket: %w", normalClose), false),
+		},
+		{
+			name: "passthrough_upstream_message",
+			err:  service.WrapOpenAIWSUpstreamError("upstream_message", fmt.Errorf("upstream closed: %w", normalClose), true),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, service.IsOpenAIWSUpstreamError(tc.err))
+			require.Equal(t, coderws.StatusNormalClosure, coderws.CloseStatus(tc.err))
+			require.False(t, openAIWSIngressEndedByClient(tc.err),
+				"upstream StatusNormalClosure must not be classified as a healthy client close")
+			require.True(t, shouldReportOpenAIWSProxyAccountFailure(tc.err),
+				"upstream StatusNormalClosure must be attributed as an upstream proxy failure")
+		})
+	}
+
+	t.Run("account_busy_is_not_upstream_error", func(t *testing.T) {
+		busyErr := &service.OpenAIWSAccountBusyError{AccountID: 42}
+		require.False(t, service.IsOpenAIWSUpstreamError(busyErr))
+		require.False(t, shouldReportOpenAIWSProxyAccountFailure(busyErr))
+	})
+
+	t.Run("client_cancel_mid_turn_remains_client_close", func(t *testing.T) {
+		cancelErr := service.WrapOpenAIWSUpstreamError("read_upstream", fmt.Errorf("read upstream websocket event: %w", context.Canceled), false)
+		require.True(t, openAIWSIngressEndedByClient(cancelErr))
+	})
+}
+
+func TestOpenAIResponsesWebSocket_UpstreamMidTurnNormalClosureClosesWith1011AndReportsFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, mode := range []string{
+		service.OpenAIWSIngressModeCtxPool,
+		service.OpenAIWSIngressModePassthrough,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			var upstreamConns atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamConns.Add(1)
+				conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				_, _, err = conn.Read(r.Context())
+				if err != nil {
+					return
+				}
+				_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_mid_close_1","status":"in_progress"}}`))
+				_ = conn.Close(coderws.StatusNormalClosure, "")
+			}))
+			t.Cleanup(upstream.Close)
+
+			groupID := int64(4310)
+			accounts := []service.Account{
+				{
+					ID: 9971, Name: "ws-midturn-1000-" + mode,
+					Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 1,
+					Credentials: map[string]any{"api_key": "sk-midturn", "base_url": upstream.URL},
+					Extra: map[string]any{
+						"openai_apikey_responses_websockets_v2_enabled": true,
+						"openai_apikey_responses_websockets_v2_mode":    mode,
+					},
+				},
+			}
+
+			cfg := &config.Config{}
+			cfg.RunMode = config.RunModeSimple
+			cfg.Default.RateMultiplier = 1
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+
+			accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
+			rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil, nil)
+			billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billingCacheSvc.Stop)
+			gatewaySvc := service.NewOpenAIGatewayService(
+				accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+				service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc, nil,
+				&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+			)
+			cache := &concurrencyCacheMock{
+				acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			}
+			h := &OpenAIGatewayHandler{
+				gatewayService:      gatewaySvc,
+				billingCacheService: billingCacheSvc,
+				apiKeyService:       &service.APIKeyService{},
+				concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+				maxAccountSwitches:  1,
+			}
+			apiKey := &service.APIKey{
+				ID: 1971, GroupID: &groupID,
+				User:  &service.User{ID: 1871, Status: service.StatusActive},
+				Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+			}
+
+			core, observedLogs := observer.New(zap.DebugLevel)
+			handlerDone := make(chan struct{})
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Request = c.Request.WithContext(logger.IntoContext(c.Request.Context(), zap.New(core)))
+				c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 2})
+				c.Next()
+			})
+			router.GET("/openai/v1/responses", func(c *gin.Context) {
+				defer close(handlerDone)
+				h.ResponsesWebSocket(c)
+			})
+			srv := httptest.NewServer(router)
+			t.Cleanup(srv.Close)
+
+			conn := dialOpenAIWSUserSlotTestClient(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/openai/v1/responses")
+			writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":[{"type":"input_text","text":"hello"}]}`)
+
+			ev, err := readOpenAIWSUserSlotTestEvent(conn)
+			require.NoError(t, err)
+			require.Equal(t, "response.created", gjson.GetBytes(ev, "type").String())
+
+			_, err = readOpenAIWSUserSlotTestEvent(conn)
+			require.Error(t, err)
+			require.Equal(t, coderws.StatusInternalError, coderws.CloseStatus(err),
+				"upstream mid-turn 1000 must close downstream with 1011, not 1000: err=%v", err)
+
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for ResponsesWebSocket handler to finish")
+			}
+
+			require.Equal(t, int32(1), upstreamConns.Load(), "mid-turn close after upstream frame must not retry")
+			require.NotEmpty(t, observedLogs.FilterMessage("openai.websocket_proxy_failed").All(),
+				"upstream mid-turn 1000 must log openai.websocket_proxy_failed")
+			require.Empty(t, observedLogs.FilterMessage("openai.websocket_ingress_closed_normally").All(),
+				"upstream mid-turn 1000 must not log openai.websocket_ingress_closed_normally")
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocket_ZeroFrameUpstreamNormalCloseFailsOverAcrossAccounts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("turn1_fails_over_without_closing_client", func(t *testing.T) {
+		var acc1Dials atomic.Int32
+		acc1Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			acc1Dials.Add(1)
+			conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			_, _, err = conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_ = conn.Close(coderws.StatusNormalClosure, "")
+		}))
+		t.Cleanup(acc1Server.Close)
+
+		var acc2Dials atomic.Int32
+		acc2Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			acc2Dials.Add(1)
+			conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			_, _, err = conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_acc2_t1","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`))
+		}))
+		t.Cleanup(acc2Server.Close)
+
+		groupID := int64(4311)
+		accounts := []service.Account{
+			{
+				ID: 9981, Name: "ws-failover-acc1", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 1,
+				Credentials: map[string]any{"api_key": "sk-acc1", "base_url": acc1Server.URL},
+				Extra: map[string]any{
+					"openai_apikey_responses_websockets_v2_enabled": true,
+					"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeCtxPool,
+				},
+			},
+			{
+				ID: 9982, Name: "ws-failover-acc2", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 2,
+				Credentials: map[string]any{"api_key": "sk-acc2", "base_url": acc2Server.URL},
+				Extra: map[string]any{
+					"openai_apikey_responses_websockets_v2_enabled": true,
+					"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeCtxPool,
+				},
+			},
+		}
+
+		cfg := &config.Config{}
+		cfg.RunMode = config.RunModeSimple
+		cfg.Default.RateMultiplier = 1
+		cfg.Security.URLAllowlist.Enabled = false
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+		cfg.Gateway.OpenAIWS.Enabled = true
+		cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+		cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+		cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+		cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+		cfg.Gateway.MaxAccountSwitches = 2
+
+		accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
+		rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil, nil)
+		billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billingCacheSvc.Stop)
+		gatewaySvc := service.NewOpenAIGatewayService(
+			accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+			service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc, nil,
+			&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		)
+		cache := &concurrencyCacheMock{
+			acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+		}
+		h := &OpenAIGatewayHandler{
+			gatewayService:      gatewaySvc,
+			billingCacheService: billingCacheSvc,
+			apiKeyService:       &service.APIKeyService{},
+			concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+			maxAccountSwitches:  2,
+		}
+		apiKey := &service.APIKey{
+			ID: 1981, GroupID: &groupID,
+			User:  &service.User{ID: 1881, Status: service.StatusActive},
+			Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		}
+
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 2})
+			c.Next()
+		})
+		router.GET("/openai/v1/responses", h.ResponsesWebSocket)
+		srv := httptest.NewServer(router)
+		t.Cleanup(srv.Close)
+
+		conn := dialOpenAIWSUserSlotTestClient(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/openai/v1/responses")
+		writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":[{"type":"input_text","text":"hello"}]}`)
+		ev, err := readOpenAIWSUserSlotTestEvent(conn)
+		require.NoError(t, err)
+		require.Equal(t, "resp_acc2_t1", gjson.GetBytes(ev, "response.id").String())
+		require.Equal(t, int32(2), acc1Dials.Load(), "account 1 should attempt initial + 1 fresh-conn retry before failover")
+		require.Equal(t, int32(1), acc2Dials.Load(), "account 2 should serve the turn after failover")
+	})
+
+	t.Run("turn2_safe_replay_fails_over_without_old_previous_response_id", func(t *testing.T) {
+		var acc1Reads atomic.Int32
+		acc1Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			for {
+				_, _, err := conn.Read(r.Context())
+				if err != nil {
+					return
+				}
+				n := acc1Reads.Add(1)
+				if n == 1 {
+					_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.output_item.done","item":{"id":"fc_fo_1","type":"function_call","call_id":"call_fo_1","name":"lookup","arguments":"{}"}}`))
+					_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_acc1_t1","model":"gpt-5.1","output":[{"id":"fc_fo_1","type":"function_call","call_id":"call_fo_1","name":"lookup","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":1}}}`))
+					continue
+				}
+				_ = conn.Close(coderws.StatusNormalClosure, "")
+				return
+			}
+		}))
+		t.Cleanup(acc1Server.Close)
+
+		var acc2Mu sync.Mutex
+		var acc2Payloads [][]byte
+		acc2Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			_, payload, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			acc2Mu.Lock()
+			acc2Payloads = append(acc2Payloads, append([]byte(nil), payload...))
+			acc2Mu.Unlock()
+			_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_acc2_t2","model":"gpt-5.1","usage":{"input_tokens":2,"output_tokens":1}}}`))
+		}))
+		t.Cleanup(acc2Server.Close)
+
+		groupID := int64(4312)
+		accounts := []service.Account{
+			{
+				ID: 9983, Name: "ws-t2-failover-acc1", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 1,
+				Credentials: map[string]any{"api_key": "sk-acc1", "base_url": acc1Server.URL},
+				Extra: map[string]any{
+					"openai_apikey_responses_websockets_v2_enabled": true,
+					"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeCtxPool,
+				},
+			},
+			{
+				ID: 9984, Name: "ws-t2-failover-acc2", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 2,
+				Credentials: map[string]any{"api_key": "sk-acc2", "base_url": acc2Server.URL},
+				Extra: map[string]any{
+					"openai_apikey_responses_websockets_v2_enabled": true,
+					"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeCtxPool,
+				},
+			},
+		}
+
+		cfg := &config.Config{}
+		cfg.RunMode = config.RunModeSimple
+		cfg.Default.RateMultiplier = 1
+		cfg.Security.URLAllowlist.Enabled = false
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+		cfg.Gateway.OpenAIWS.Enabled = true
+		cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+		cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+		cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+		cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+		cfg.Gateway.MaxAccountSwitches = 2
+
+		accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
+		rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil, nil)
+		billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billingCacheSvc.Stop)
+		gatewaySvc := service.NewOpenAIGatewayService(
+			accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+			service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc, nil,
+			&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		)
+		cache := &concurrencyCacheMock{
+			acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+		}
+		h := &OpenAIGatewayHandler{
+			gatewayService:      gatewaySvc,
+			billingCacheService: billingCacheSvc,
+			apiKeyService:       &service.APIKeyService{},
+			concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+			maxAccountSwitches:  2,
+		}
+		apiKey := &service.APIKey{
+			ID: 1983, GroupID: &groupID,
+			User:  &service.User{ID: 1883, Status: service.StatusActive},
+			Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		}
+
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 2})
+			c.Next()
+		})
+		router.GET("/openai/v1/responses", h.ResponsesWebSocket)
+		srv := httptest.NewServer(router)
+		t.Cleanup(srv.Close)
+
+		conn := dialOpenAIWSUserSlotTestClient(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/openai/v1/responses")
+		writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","store":false,"input":[{"type":"input_text","text":"run lookup"}]}`)
+		ev1, err := readOpenAIWSUserSlotTestEvent(conn)
+		require.NoError(t, err)
+		require.Equal(t, "response.output_item.done", gjson.GetBytes(ev1, "type").String())
+		ev2, err := readOpenAIWSUserSlotTestEvent(conn)
+		require.NoError(t, err)
+		require.Equal(t, "resp_acc1_t1", gjson.GetBytes(ev2, "response.id").String())
+
+		// Turn 2: account 1 closes with zero-frame 1000 on both initial + fresh retry -> fails over to account 2
+		writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","store":false,"previous_response_id":"resp_acc1_t1","input":[{"type":"function_call_output","call_id":"call_fo_1","output":"ok"}]}`)
+		ev3, err := readOpenAIWSUserSlotTestEvent(conn)
+		require.NoError(t, err)
+		require.Equal(t, "resp_acc2_t2", gjson.GetBytes(ev3, "response.id").String())
+
+		require.Equal(t, int32(3), acc1Reads.Load(), "account 1 should serve turn 1 + attempt turn 2 twice before failover")
+		acc2Mu.Lock()
+		require.Len(t, acc2Payloads, 1)
+		got := acc2Payloads[0]
+		acc2Mu.Unlock()
+		require.False(t, gjson.GetBytes(got, "previous_response_id").Exists(), "account 2 must never receive account 1's previous_response_id")
+		require.Equal(t, 3, len(gjson.GetBytes(got, "input").Array()))
+		require.Equal(t, "function_call", gjson.GetBytes(got, "input.1.type").String())
+		require.Equal(t, "function_call_output", gjson.GetBytes(got, "input.2.type").String())
+	})
 }

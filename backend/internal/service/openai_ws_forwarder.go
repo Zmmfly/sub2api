@@ -160,6 +160,71 @@ func wrapOpenAIWSIngressTurnError(stage string, cause error, wroteDownstream boo
 	}
 }
 
+// WrapOpenAIWSUpstreamError marks an error as originating from an upstream
+// WebSocket stage while preserving the underlying error message and chain.
+func WrapOpenAIWSUpstreamError(stage string, cause error, wroteDownstream bool) error {
+	return wrapOpenAIWSIngressTurnError(stage, cause, wroteDownstream)
+}
+
+// IsOpenAIWSUpstreamError reports whether err originated from an upstream
+// WebSocket operation (dial/acquire, write, read, or upstream error event)
+// rather than a downstream client disconnect or local control-plane close.
+func IsOpenAIWSUpstreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var turnErr *openAIWSIngressTurnError
+	if errors.As(err, &turnErr) && turnErr != nil {
+		switch strings.TrimSpace(turnErr.stage) {
+		case "acquire_upstream", "write_upstream", "read_upstream", "read_upstream_after_event", "upstream_message", openAIWSIngressStagePreviousResponseNotFound:
+			return true
+		}
+	}
+	var dialErr *openAIWSDialError
+	if errors.As(err, &dialErr) && dialErr != nil {
+		return true
+	}
+	return false
+}
+
+type openAIWSTransportFailoverError struct {
+	failover *UpstreamFailoverError
+	cause    error
+}
+
+func (e *openAIWSTransportFailoverError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	if e.failover != nil {
+		return e.failover.Error()
+	}
+	return "upstream websocket transport failed"
+}
+
+func (e *openAIWSTransportFailoverError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return []error{e.cause, e.failover}
+}
+
+func newOpenAIWSTransportFailoverError(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &openAIWSTransportFailoverError{
+		failover: &UpstreamFailoverError{
+			StatusCode: 0,
+			Reason:     "upstream_ws_transport_failed",
+		},
+		cause: cause,
+	}
+}
+
 func isOpenAIWSIngressTurnRetryable(err error) bool {
 	var turnErr *openAIWSIngressTurnError
 	if !errors.As(err, &turnErr) || turnErr == nil {

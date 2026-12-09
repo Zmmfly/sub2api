@@ -653,7 +653,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			if hooks != nil && hooks.BeforeTurn != nil {
-				if err := hooks.BeforeTurn(turn); err != nil {
+				if err := hooks.beforeTurn(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel, routeHistory); err != nil {
 					return err
 				}
 			}
@@ -1729,7 +1729,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {
-			if err := hooks.BeforeTurn(turn); err != nil {
+			if err := hooks.beforeTurn(turn, currentClientPayload, currentOriginalModel, routeHistory); err != nil {
 				return err
 			}
 		}

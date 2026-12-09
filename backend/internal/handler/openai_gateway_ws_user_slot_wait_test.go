@@ -23,7 +23,7 @@ import (
 // upstream account. userSlotFree decides every user slot acquisition attempt;
 // the account slot is always free. The returned counter reports how many
 // messages reached the upstream.
-func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32) bool) (string, *atomic.Int32) {
+func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32) bool, accountSlotFree ...func(attempt int32) bool) (string, *atomic.Int32) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -91,13 +91,17 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
 
-	var userAttempts atomic.Int32
+	var userAttempts, accountAttempts atomic.Int32
+	accountAvailable := func(int32) bool { return true }
+	if len(accountSlotFree) > 0 && accountSlotFree[0] != nil {
+		accountAvailable = accountSlotFree[0]
+	}
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
 			return userSlotFree(userAttempts.Add(1)), nil
 		},
 		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
+			return accountAvailable(accountAttempts.Add(1)), nil
 		},
 	}
 	h := &OpenAIGatewayHandler{
@@ -171,6 +175,29 @@ func TestOpenAIResponsesWebSocket_WaitsForUserSlotOnEveryTurn(t *testing.T) {
 	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
 	require.Equal(t, "resp_slot_wait_2", gjson.GetBytes(event, "response.id").String())
 
+	require.Equal(t, int32(2), upstreamMessages.Load())
+}
+
+func TestOpenAIResponsesWebSocket_WaitsForLaterTurnAccountSlot(t *testing.T) {
+	previousWait := openAIWSAccountSlotWait
+	openAIWSAccountSlotWait = 2 * time.Second
+	t.Cleanup(func() { openAIWSAccountSlotWait = previousWait })
+
+	url, upstreamMessages := newOpenAIWSUserSlotTestServer(t, func(int32) bool { return true }, func(attempt int32) bool {
+		return attempt >= 2
+	})
+	conn := dialOpenAIWSUserSlotTestClient(t, url)
+
+	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","input":[{"role":"user","content":"first"}]}`)
+	event, err := readOpenAIWSUserSlotTestEvent(conn)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+
+	writeOpenAIWSUserSlotTestMessage(t, conn, `{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_slot_wait_1","input":[{"role":"user","content":"second"}]}`)
+	event, err = readOpenAIWSUserSlotTestEvent(conn)
+	require.NoError(t, err, "a momentarily full account must not close the downstream socket")
+	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+	require.Equal(t, "resp_slot_wait_2", gjson.GetBytes(event, "response.id").String())
 	require.Equal(t, int32(2), upstreamMessages.Load())
 }
 

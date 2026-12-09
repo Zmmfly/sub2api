@@ -3526,6 +3526,9 @@ func (h *OpenAIGatewayHandler) serveResponsesWebSocketRoute(c *gin.Context, sess
 	switchCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
+	if frame.ExcludedAccountID > 0 {
+		failedAccountIDs[frame.ExcludedAccountID] = struct{}{}
+	}
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
@@ -3982,7 +3985,7 @@ func (h *OpenAIGatewayHandler) serveResponsesWebSocketRoute(c *gin.Context, sess
 				if !userAcquired {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", nil)
 				}
-				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
+				accountReleaseFunc, accountAcquired, err := h.acquireOpenAIWSAccountSlot(ctx, account.ID, accountMaxConcurrency)
 				if err != nil {
 					if userReleaseFunc != nil {
 						userReleaseFunc()
@@ -3992,6 +3995,9 @@ func (h *OpenAIGatewayHandler) serveResponsesWebSocketRoute(c *gin.Context, sess
 				if !accountAcquired {
 					if userReleaseFunc != nil {
 						userReleaseFunc()
+					}
+					if ctx.Err() == nil {
+						return &service.OpenAIWSAccountBusyError{AccountID: account.ID}
 					}
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
 				}
@@ -4133,6 +4139,11 @@ func (h *OpenAIGatewayHandler) serveResponsesWebSocketRoute(c *gin.Context, sess
 			if errors.As(err, &next) && next.Payload != nil {
 				reqLog.Info("openai.websocket_model_reroute", zap.String("model", next.Model), zap.Int64("previous_account_id", account.ID))
 				return next
+			}
+			var routeErr *service.OpenAIWSRouteError
+			if service.IsOpenAIWSRerouteInputError(err) && errors.As(err, &routeErr) {
+				session.retryRoute = service.WriteOpenAIWSRouteError(ctx, wsConn, routeErr.Code, routeErr.Param, routeErr.Message)
+				return
 			}
 			if service.IsOpenAIWSSessionPreemptedError(err) {
 				// 关闭帧已由抢占登记在取消前发给本连接，这里只记录并释放。
@@ -5000,6 +5011,20 @@ func blockedModelAllowlistCandidate(group *service.Group, candidates []string) s
 // and repeated rejections move the whole session to HTTP. It stays well below
 // the default Codex stream idle timeout of five minutes.
 var openAIWSUserSlotWait = 60 * time.Second
+var openAIWSAccountSlotWait = 60 * time.Second
+
+func (h *OpenAIGatewayHandler) acquireOpenAIWSAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (func(), bool, error) {
+	releaseFunc, err := h.concurrencyHelper.AcquireAccountSlotForWebSocketWithWait(ctx, accountID, maxConcurrency, openAIWSAccountSlotWait)
+	if err == nil {
+		return releaseFunc, true, nil
+	}
+	var concurrencyErr *ConcurrencyError
+	var queueFullErr *WaitQueueFullError
+	if errors.As(err, &concurrencyErr) || errors.As(err, &queueFullErr) || ctx.Err() != nil {
+		return nil, false, nil
+	}
+	return nil, false, err
+}
 
 // acquireOpenAIWSUserSlot waits for a user concurrency slot for a WebSocket
 // turn instead of rejecting it at once. By the time a turn needs a slot, the

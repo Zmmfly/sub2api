@@ -23,6 +23,15 @@ import (
 // It never represents an upstream failure or a downstream close code.
 var ErrOpenAIWSReselectAccount = errors.New("select a new account for this websocket turn")
 
+// OpenAIWSAccountBusyError asks the scheduler to move an unsent turn away
+// from an account whose bounded slot wait has been exhausted.
+type OpenAIWSAccountBusyError struct {
+	AccountID int64
+}
+
+func (e *OpenAIWSAccountBusyError) Error() string { return ErrOpenAIWSReselectAccount.Error() }
+func (e *OpenAIWSAccountBusyError) Unwrap() error { return ErrOpenAIWSReselectAccount }
+
 // OpenAIWSRouteError carries a structured WebSocket error event that keeps the
 // downstream connection open so the client can send a corrected turn.
 type OpenAIWSRouteError struct {
@@ -81,6 +90,8 @@ func isOpenAIWSRerouteInputError(err error) bool {
 	return errors.As(err, &input) && input.Code == "full_context_required"
 }
 
+func IsOpenAIWSRerouteInputError(err error) bool { return isOpenAIWSRerouteInputError(err) }
+
 func rejectOpenAIWSConflictingFields(payload []byte) error {
 	if field, conflict := requestmodel.ConflictingField("application/json", payload); conflict {
 		return NewOpenAIWSClientCloseError(
@@ -94,10 +105,11 @@ func rejectOpenAIWSConflictingFields(payload []byte) error {
 
 // OpenAIWSModelReroute transfers one as-yet-unsent create to the scheduler.
 type OpenAIWSModelReroute struct {
-	Payload   []byte
-	Model     string
-	StartedAt time.Time
-	history   *openAIWSRouteHistory
+	Payload           []byte
+	Model             string
+	StartedAt         time.Time
+	ExcludedAccountID int64
+	history           *openAIWSRouteHistory
 }
 
 func (r *OpenAIWSModelReroute) Error() string { return ErrOpenAIWSReselectAccount.Error() }
@@ -123,6 +135,17 @@ func (h *openAIWSRouteHistory) begin(body []byte) {
 		h.output = openAIWSReplayOutput{}
 		h.unfinished = nil
 	}
+}
+
+func (h *openAIWSRouteHistory) abortTurn() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.request = nil
+	h.output = openAIWSReplayOutput{}
+	h.unfinished = nil
 }
 
 func openAIWSNormalizeStringInput(raw json.RawMessage) ([]json.RawMessage, error) {
@@ -291,15 +314,27 @@ func (hooks *OpenAIWSIngressHooks) checkModelReroute(ctx context.Context, body [
 	return openAIWSModelRouteError(err, body, model, history)
 }
 
-func openAIWSModelRouteError(err error, body []byte, model string, history *openAIWSRouteHistory) error {
-	if !errors.Is(err, ErrOpenAIWSReselectAccount) {
-		return err
+func openAIWSModelRouteError(routeErr error, body []byte, model string, history *openAIWSRouteHistory) error {
+	if !errors.Is(routeErr, ErrOpenAIWSReselectAccount) {
+		return routeErr
 	}
 	next, err := prepareOpenAIWSModelReroute(body, model, history)
 	if err != nil {
+		history.abortTurn()
 		return err
 	}
+	var busy *OpenAIWSAccountBusyError
+	if errors.As(routeErr, &busy) {
+		next.ExcludedAccountID = busy.AccountID
+	}
 	return next
+}
+
+func (hooks *OpenAIWSIngressHooks) beforeTurn(turn int, body []byte, model string, history *openAIWSRouteHistory) error {
+	if hooks == nil || hooks.BeforeTurn == nil {
+		return nil
+	}
+	return openAIWSModelRouteError(hooks.BeforeTurn(turn), body, model, history)
 }
 
 func prepareOpenAIWSModelReroute(body []byte, model string, history *openAIWSRouteHistory) (*OpenAIWSModelReroute, error) {

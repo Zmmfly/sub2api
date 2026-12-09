@@ -89,6 +89,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	clientTraffic := OpenAIWSClientTrafficFromContext(ctx)
 	ctx = withOpenAIWSClientReader(ctx, c, clientConn)
 	clientReader := openAIWSClientReaderFrom(ctx)
+	var routeHistory *openAIWSRouteHistory
+	if hooks != nil && hooks.ResolveTurnRoute != nil {
+		if clientReader.routeHistory == nil {
+			clientReader.routeHistory = &openAIWSRouteHistory{}
+		}
+		routeHistory = clientReader.routeHistory
+		routeHistory.begin(firstClientMessage)
+	}
 	// A handler may reuse the same gin context across account failover attempts.
 	// Never let an OAuth attempt's response aliases leak into the next account.
 	setCodexToolNameReverse(c, nil)
@@ -155,6 +163,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				firstClientMessage,
 				hooks,
 				wsDecision,
+				routeHistory,
 			)
 		case OpenAIWSIngressModeHTTPBridge:
 			forceHTTPBridge = true
@@ -419,6 +428,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if hooks != nil && hooks.MapRequestModel != nil {
 			mappedModel, mapErr := hooks.MapRequestModel(turn, originalModel)
 			if mapErr != nil {
+				mapErr = openAIWSModelRouteError(mapErr, trimmed, originalModel, routeHistory)
 				return openAIWSClientPayload{}, mapErr
 			}
 			if mappedModel = strings.TrimSpace(mappedModel); mappedModel != "" {
@@ -527,40 +537,33 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
 		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
-		return clientTraffic.WriteClientMessage(writeCtx, clientConn, coderws.MessageText, message)
+		err := clientTraffic.WriteClientMessage(writeCtx, clientConn, coderws.MessageText, message)
+		if err == nil {
+			routeHistory.observe(message)
+		}
+		return err
 	}
 
 	// Every message returned here starts the next turn, even one rejected later.
 	readClientMessage := func() ([]byte, error) {
-		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
 		for {
-			msgType, payload, readErr := clientTraffic.ReadClientMessage(
-				ctx,
-				clientConn,
-				idleTimeout,
-				coderws.StatusNormalClosure,
-				"websocket idle timeout",
-			)
-			if readErr != nil {
-				var closeErr *OpenAIWSClientCloseError
-				if errors.As(readErr, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
-					logOpenAIWSModeInfo("ingress_ws_inter_turn_idle_timeout account_id=%d timeout_seconds=%d", account.ID, int(idleTimeout.Seconds()))
-				}
-				return nil, readErr
+			payload, err := s.readNextOpenAIWSClientTurn(ctx, clientReader, account.ID)
+			if err != nil {
+				return nil, err
 			}
-			if id, interrupt := openAIWSInterruptID(payload); interrupt {
-				if err := clientReader.replyIdleInterrupt(ctx, id, s.openAIWSWriteTimeout()); err != nil {
-					return nil, err
+			if routeHistory != nil {
+				model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
+				if err := hooks.checkModelReroute(ctx, payload, model, routeHistory); err != nil {
+					if !isOpenAIWSRerouteInputError(err) {
+						return nil, err
+					}
+					if err := writeClientMessage(openAIWSRouteErrorEvent(err)); err != nil {
+						return nil, err
+					}
+					clientTraffic.EndTurn()
+					continue
 				}
-				continue
-			}
-			clientTraffic.BeginTurn()
-			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
-				return nil, NewOpenAIWSClientCloseError(
-					coderws.StatusPolicyViolation,
-					fmt.Sprintf("unsupported websocket client message type: %s", msgType.String()),
-					nil,
-				)
+				routeHistory.begin(payload)
 			}
 			return payload, nil
 		}
@@ -589,7 +592,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		preferredConnID = ""
 		storeDisabled = s.isOpenAIWSStoreDisabledInRequestRaw(payload.payloadRaw, account)
-		if useHTTPBridge {
+		if useHTTPBridge || (hooks != nil && hooks.ModelRerouted) {
 			// Sticky account affinity may be shared, but an HTTP bridge must not
 			// inherit another connection's native WS turn state or socket binding.
 			return

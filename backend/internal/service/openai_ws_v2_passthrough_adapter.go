@@ -34,7 +34,8 @@ type openAIWSClientFrameConn struct {
 	// of the manifest the gateway served them.
 	rewriteModelsETag func([]byte) []byte
 	// traffic meters the client connection; nil leaves it unmeasured.
-	traffic *OpenAIWSClientTraffic
+	traffic      *OpenAIWSClientTraffic
+	routeHistory *openAIWSRouteHistory
 }
 
 // openAIWSTurnTrafficFrameConn marks the active turn's upstream attribution
@@ -684,7 +685,11 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 			payload = rewritten
 		}
 	}
-	return c.traffic.WriteClientMessage(ctx, c.conn, msgType, payload)
+	err := c.traffic.WriteClientMessage(ctx, c.conn, msgType, payload)
+	if err == nil && msgType == coderws.MessageText {
+		c.routeHistory.observe(payload)
+	}
+	return err
 }
 
 func (c *openAIWSClientFrameConn) Close() error {
@@ -705,6 +710,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
 	wsDecision OpenAIWSProtocolDecision,
+	routeHistory *openAIWSRouteHistory,
 ) error {
 	// The same request context survives scheduler failover attempts. Clear any
 	// reverse mapping installed by the prior account before processing frames.
@@ -993,6 +999,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
 	clientFrameConn := &openAIWSClientFrameConn{
+		routeHistory:         routeHistory,
 		conn:                 clientConn,
 		controlCtx:           ctx,
 		interTurnIdleTimeout: s.openAIWSIngressInterTurnIdleTimeout(),
@@ -1013,6 +1020,21 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
 		},
 	}
+	routeErrorSent := errors.New("websocket route error delivered for this frame")
+	handleRouteError := func(err error) error {
+		if !isOpenAIWSRerouteInputError(err) {
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
+		defer cancel()
+		writeErr := clientFrameConn.WriteFrame(writeCtx, coderws.MessageText, openAIWSRouteErrorEvent(err))
+		clientTraffic.EndTurn()
+		clientFrameConn.markTurnCompleted()
+		if writeErr != nil {
+			return writeErr
+		}
+		return routeErrorSent
+	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,
 		// 注意线程安全：filter 仅在 runClientToUpstream 这一条
@@ -1030,6 +1052,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("websocket request payload declares field %.64q more than once", field), nil)
 			}
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			clientFrame := payload
 			isResponseCreate := eventType == "response.create"
 			responseCreateAt := time.Time{}
 			acceptedTurn := false
@@ -1041,12 +1064,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				// Start before any check can reject the request or relay it upstream.
 				clientTraffic.BeginTurn()
-				upstreamTurnTraffic.Store(clientTraffic.beginUpstreamTurnTraffic(upstreamConn))
 				defer func() {
 					if !acceptedTurn {
 						turnLifecycle.cancelResponseCreate()
 					}
 				}()
+				model := usageMeta.requestModelForFrame(payload)
+				if model == "" {
+					model = capturedSessionModel
+				}
+				if err := hooks.checkModelReroute(ctx, payload, model, routeHistory); err != nil {
+					return nil, nil, handleRouteError(err)
+				}
+				routeHistory.begin(payload)
+				upstreamTurnTraffic.Store(clientTraffic.beginUpstreamTurnTraffic(upstreamConn))
 			}
 			responsesLite := isResponseCreate && isOpenAIResponsesLiteWebSocketPayload(payload)
 			if isResponseCreate {
@@ -1106,18 +1137,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return payload, nil, err
 					}
 				}
-				if hooks != nil && hooks.BeforeTurn != nil {
-					if err := hooks.BeforeTurn(turnNo); err != nil {
-						return payload, nil, err
-					}
-				}
 				if hooks != nil && hooks.MapRequestModel != nil {
 					upstreamModel, err := hooks.MapRequestModel(turnNo, requestModelForThisFrame)
 					if err != nil {
-						return payload, nil, err
+						return payload, nil, handleRouteError(openAIWSModelRouteError(err, clientFrame, requestModelForThisFrame, routeHistory))
 					}
 					if upstreamModel = strings.TrimSpace(upstreamModel); upstreamModel != "" {
 						payload = s.ReplaceModelInBody(payload, upstreamModel)
+					}
+				}
+				if hooks != nil && hooks.BeforeTurn != nil {
+					if err := hooks.BeforeTurn(turnNo); err != nil {
+						return payload, nil, err
 					}
 				}
 			}
@@ -1202,6 +1233,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	readNextClientFrame := func(readCtx context.Context, conn openaiwsv2.FrameConn) (coderws.MessageType, []byte, error) {
 		for {
 			msgType, payload, readErr := conn.ReadFrame(readCtx)
+			if errors.Is(readErr, routeErrorSent) {
+				continue // the frame-level error was delivered, keep the binding
+			}
 			if readErr != nil {
 				return msgType, payload, readErr
 			}
@@ -1462,6 +1496,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	)
 
 	relayErr := relayExit.Err
+	if errors.Is(relayErr, ErrOpenAIWSReselectAccount) {
+		return relayErr
+	}
 	var firstOutputTimeoutErr *openAIWSPassthroughFirstOutputTimeoutError
 	if errors.As(relayErr, &firstOutputTimeoutErr) {
 		deadline := firstOutputTimeoutErr.deadline

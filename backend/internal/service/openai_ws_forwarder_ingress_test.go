@@ -15,6 +15,33 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIWSModelRerouteReplaysPublicItems(t *testing.T) {
+	history := &openAIWSRouteHistory{}
+	history.begin([]byte(`{"type":"response.create","input":"question"}`))
+	history.observe([]byte(`{"type":"response.completed","response":{"id":"resp_a","output":[{"type":"message","id":"msg_a","role":"assistant","content":"answer"},{"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"}]}}`))
+	next, err := prepareOpenAIWSModelReroute([]byte(`{"type":"response.create","model":"other","input":[{"type":"function_call_output","call_id":"call_a","output":"ok"}]}`), "other", history)
+	require.NoError(t, err)
+	items := gjson.GetBytes(next.Payload, "input").Array()
+	require.Len(t, items, 4)
+	require.Equal(t, "question", items[0].Get("content.0.text").String())
+	require.Equal(t, "answer", items[1].Get("content").String())
+	require.Equal(t, "call_a", items[2].Get("call_id").String())
+	require.Equal(t, "ok", items[3].Get("output").String())
+
+	next, err = prepareOpenAIWSModelReroute([]byte(`{"type":"response.create","input":[{"type":"item_reference","id":"msg_a"}]}`), "other", history)
+	require.NoError(t, err)
+	require.Equal(t, "message", gjson.GetBytes(next.Payload, "input.0.type").String())
+	require.Equal(t, "answer", gjson.GetBytes(next.Payload, "input.0.content").String())
+	_, err = prepareOpenAIWSModelReroute([]byte(`{"input":[{"type":"item_reference","id":"foreign"}]}`), "other", history)
+	require.True(t, isOpenAIWSRerouteInputError(err))
+
+	history.begin([]byte(`{"previous_response_id":"resp_a","input":"more"}`))
+	history.observe([]byte(`{"type":"response.output_text.delta","item_id":"msg_b","delta":"partial"}`))
+	history.observe([]byte(`{"type":"response.completed","response":{"id":"resp_b"}}`))
+	_, err = prepareOpenAIWSModelReroute([]byte(`{"previous_response_id":"resp_b","input":"next"}`), "other", history)
+	require.True(t, isOpenAIWSRerouteInputError(err), "a partial output must never become complete replay context")
+}
+
 func TestIsOpenAIWSClientDisconnectError(t *testing.T) {
 	t.Parallel()
 

@@ -18,10 +18,11 @@ type openAIWSClientReaderKey struct{}
 // Hand the one outstanding read from the active response to the next turn
 // (or account retry). A pipelined create stays in this single slot.
 type openAIWSClientReader struct {
-	conn      *coderws.Conn
-	traffic   *OpenAIWSClientTraffic
-	pending   chan openAIWSClientReadResult
-	completed string
+	conn         *coderws.Conn
+	traffic      *OpenAIWSClientTraffic
+	pending      chan openAIWSClientReadResult
+	completed    string
+	routeHistory *openAIWSRouteHistory
 }
 
 func withOpenAIWSClientReader(ctx context.Context, c *gin.Context, conn *coderws.Conn) context.Context {

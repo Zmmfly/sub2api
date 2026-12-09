@@ -1788,14 +1788,10 @@ func TestOpenAIChannelForwardModelForScheduler(t *testing.T) {
 }
 
 func TestShouldReportOpenAIWSProxyAccountFailure(t *testing.T) {
-	t.Run("unsupported client model switch does not penalize account", func(t *testing.T) {
-		err := fmt.Errorf("wrapped ingress turn: %w", newOpenAIWSUnsupportedModelSwitchError("gpt-unsupported"))
+	t.Run("client model reroute does not penalize account", func(t *testing.T) {
+		err := fmt.Errorf("wrapped ingress turn: %w", &service.OpenAIWSModelReroute{Model: "gpt-other"})
 		require.False(t, shouldReportOpenAIWSProxyAccountFailure(err))
-
-		var closeErr *service.OpenAIWSClientCloseError
-		require.ErrorAs(t, err, &closeErr)
-		require.Equal(t, coderws.StatusPolicyViolation, closeErr.StatusCode())
-		require.Equal(t, "model switch requires reconnect", closeErr.Reason())
+		require.ErrorIs(t, err, service.ErrOpenAIWSReselectAccount)
 	})
 
 	t.Run("upstream policy violation still penalizes account", func(t *testing.T) {
@@ -1987,6 +1983,7 @@ type openAIResponsesWSUsageLogCase struct {
 	firstFrameCloseExpected bool
 	// secondTurnCloseExpected：第二个 turn 被拒（连接被 1008 关闭）。
 	secondTurnCloseExpected bool
+	secondTurnErrorCode     string
 	// midFrameCloseExpected：midPayload 被拒（连接被 1008 关闭），帧不到达上游。
 	midFrameCloseExpected bool
 }
@@ -3286,6 +3283,14 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		err = clientConn.Write(writeCtx, coderws.MessageText, []byte(tc.secondPayload))
 		cancelWrite()
 		require.NoError(t, err)
+		if tc.secondTurnErrorCode != "" {
+			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+			_, event, readErr := clientConn.Read(readCtx)
+			cancelRead()
+			require.NoError(t, readErr)
+			require.Equal(t, tc.secondTurnErrorCode, gjson.GetBytes(event, "error.code").String(), string(event))
+			return openAIResponsesWSUsageLogResult{}
+		}
 		if tc.secondTurnCloseExpected {
 			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
 			_, _, readErr := clientConn.Read(readCtx)

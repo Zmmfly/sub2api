@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/uploadrate"
@@ -130,5 +131,40 @@ func readOpenAIWSClientMessageMetered(
 			}
 			return closeAndJoin(coderws.StatusGoingAway, "websocket request canceled", cause)
 		}
+	}
+}
+
+func (s *OpenAIGatewayService) readNextOpenAIWSClientTurn(ctx context.Context, reader *openAIWSClientReader, accountID int64) ([]byte, error) {
+	idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
+	for {
+		msgType, payload, readErr := reader.traffic.ReadClientMessage(
+			ctx,
+			reader.conn,
+			idleTimeout,
+			coderws.StatusNormalClosure,
+			"websocket idle timeout",
+		)
+		if readErr != nil {
+			var closeErr *OpenAIWSClientCloseError
+			if errors.As(readErr, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
+				logOpenAIWSModeInfo("ingress_ws_inter_turn_idle_timeout account_id=%d timeout_seconds=%d", accountID, int(idleTimeout.Seconds()))
+			}
+			return nil, readErr
+		}
+		if id, interrupt := openAIWSInterruptID(payload); interrupt {
+			if err := reader.replyIdleInterrupt(ctx, id, s.openAIWSWriteTimeout()); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		reader.traffic.BeginTurn()
+		if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
+			return nil, NewOpenAIWSClientCloseError(
+				coderws.StatusPolicyViolation,
+				fmt.Sprintf("unsupported websocket client message type: %s", msgType.String()),
+				nil,
+			)
+		}
+		return payload, nil
 	}
 }

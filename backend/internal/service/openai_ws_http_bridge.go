@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -76,6 +77,24 @@ func openAIWSHTTPBridgeToolUpstreamName(account *Account) string {
 		return "Grok WS HTTP bridge"
 	}
 	return "OpenAI WS HTTP bridge"
+}
+
+// ResolveOpenAIWSClientCompressionMode returns the effective permessage-deflate mode
+// for client WebSocket ingress connections.
+func ResolveOpenAIWSClientCompressionMode(cfg *config.Config) coderws.CompressionMode {
+	if cfg == nil {
+		return coderws.CompressionContextTakeover
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Gateway.OpenAIWS.ClientCompressionMode)) {
+	case "no_context_takeover":
+		return coderws.CompressionNoContextTakeover
+	case "disabled", "off":
+		return coderws.CompressionDisabled
+	case "", "context_takeover":
+		return coderws.CompressionContextTakeover
+	default:
+		return coderws.CompressionContextTakeover
+	}
 }
 
 // ResolveOpenAIWSClientFirstMessageTimeout returns the effective client ingress deadline.

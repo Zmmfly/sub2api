@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -1000,6 +1001,10 @@ func (p *openAIWSConnPool) runBackgroundPingSweep() {
 			continue
 		}
 		g.Go(func() error {
+			if item.conn.isClosed() || item.conn.isUnusable() {
+				p.evictConn(item.accountID, item.conn.id)
+				return nil
+			}
 			started := time.Now()
 			idleMs := item.conn.idleDuration(started).Milliseconds()
 			if err := item.conn.pingWithTimeout(openAIWSProbePingTO); err != nil {
@@ -1016,7 +1021,11 @@ func (p *openAIWSConnPool) runBackgroundPingSweep() {
 					)
 					return nil
 				}
-				logOpenAIWSModeWarn(
+				logFn := logOpenAIWSModeWarn
+				if item.conn.isClosed() || errors.Is(err, errOpenAIWSConnClosed) || errors.Is(err, net.ErrClosed) {
+					logFn = logOpenAIWSModeInfo
+				}
+				logFn(
 					"conn_background_ping_evict conn_id=%s idle_ms=%d upstream_pings=%d cause=%s",
 					item.conn.id,
 					idleMs,

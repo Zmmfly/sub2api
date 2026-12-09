@@ -427,6 +427,7 @@ func TestRelay_UpstreamNormalCloseBeforeResponseIDIsFailure(t *testing.T) {
 	require.False(t, relayExit.Graceful)
 	require.True(t, relayExit.WroteDownstream)
 	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
+	require.Equal(t, coderws.StatusNormalClosure, coderws.CloseStatus(relayExit.Err))
 	require.Empty(t, result.RequestID)
 	require.Empty(t, result.TerminalEventType)
 	require.Len(t, clientConn.Writes(), 2)
@@ -460,6 +461,7 @@ func TestRelay_UpstreamNormalCloseBeforeTerminalIsFailure(t *testing.T) {
 	require.False(t, relayExit.Graceful)
 	require.True(t, relayExit.WroteDownstream)
 	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
+	require.Equal(t, coderws.StatusNormalClosure, coderws.CloseStatus(relayExit.Err))
 	require.Empty(t, result.TerminalEventType)
 	require.Len(t, clientConn.Writes(), 2)
 }

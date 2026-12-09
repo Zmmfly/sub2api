@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -90,8 +91,10 @@ func (s *openAIWSTrafficStats) observeRead(payloadBytes int) {
 // existed, so they are never counted.
 type openAIWSWireCounter struct {
 	io.ReadWriteCloser
-	read    openAIWSFrameMeter
-	written openAIWSFrameMeter
+	read         openAIWSFrameMeter
+	written      openAIWSFrameMeter
+	readErrMu    sync.Mutex
+	firstReadErr error
 }
 
 func (c *openAIWSWireCounter) Read(p []byte) (int, error) {
@@ -99,7 +102,30 @@ func (c *openAIWSWireCounter) Read(p []byte) (int, error) {
 	if n > 0 {
 		c.read.observe(p[:n])
 	}
+	if err != nil {
+		c.recordReadErr(err)
+	}
 	return n, err
+}
+
+func (c *openAIWSWireCounter) recordReadErr(err error) {
+	if c == nil || err == nil {
+		return
+	}
+	c.readErrMu.Lock()
+	if c.firstReadErr == nil {
+		c.firstReadErr = err
+	}
+	c.readErrMu.Unlock()
+}
+
+func (c *openAIWSWireCounter) wireReadErr() error {
+	if c == nil {
+		return nil
+	}
+	c.readErrMu.Lock()
+	defer c.readErrMu.Unlock()
+	return c.firstReadErr
 }
 
 func (c *openAIWSWireCounter) Write(p []byte) (int, error) {
@@ -179,36 +205,103 @@ func (m *openAIWSFrameMeter) observe(b []byte) {
 	}
 	if data > 0 {
 		m.payload.Add(data)
-		if m.uploadIdle != nil && m.uploadIdle.progress.Enabled() {
-			m.uploadIdle.mu.Lock()
-			m.uploadIdle.lastPayload = m.uploadIdle.now()
-			m.uploadIdle.mu.Unlock()
+		if m.uploadIdle != nil {
+			m.uploadIdle.recordPayload()
 		}
 	}
+}
+
+// openAIWSUnthrottledUploadMaxTotal resolves the overall read ceiling for an
+// active unthrottled client upload so a slowloris client cannot hold a socket
+// open indefinitely. Tests may override this hook.
+var openAIWSUnthrottledUploadMaxTotal = defaultOpenAIWSUnthrottledUploadMaxTotal
+
+func defaultOpenAIWSUnthrottledUploadMaxTotal(timeout time.Duration) time.Duration {
+	const minTotal = 5 * time.Minute
+	if timeout <= 0 {
+		return minTotal
+	}
+	if timeout > time.Duration(math.MaxInt64)/10 {
+		return time.Duration(math.MaxInt64)
+	}
+	if total := timeout * 10; total > minTotal {
+		return total
+	}
+	return minTotal
 }
 
 // The idle clock discounts server-imposed waits. Only nonempty data payload,
 // including a partial frame, restarts the timer.
 type wsUploadIdleClock struct {
-	progress    *uploadrate.Progress
 	mu          sync.Mutex
+	progress    *uploadrate.Progress
 	lastPayload time.Time
 }
 
 func (c *wsUploadIdleClock) now() time.Time {
-	return time.Now().Add(-c.progress.TotalWait())
+	if c == nil {
+		return time.Now()
+	}
+	c.mu.Lock()
+	progress := c.progress
+	c.mu.Unlock()
+	if progress == nil {
+		return time.Now()
+	}
+	return time.Now().Add(-progress.TotalWait())
+}
+
+func (c *wsUploadIdleClock) recordPayload() {
+	if c == nil {
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	c.lastPayload = now
+	c.mu.Unlock()
 }
 
 func (c *wsUploadIdleClock) remaining(start time.Time, timeout time.Duration) time.Duration {
-	if c == nil || !c.progress.Enabled() {
+	if c == nil || timeout <= 0 || start.IsZero() {
 		return 0
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lastPayload.After(start) {
-		start = c.lastPayload
+	progress := c.progress
+	lastPayload := c.lastPayload
+	c.mu.Unlock()
+
+	if progress != nil && progress.Enabled() {
+		now := time.Now().Add(-progress.TotalWait())
+		if lastPayload.After(start) {
+			start = lastPayload
+		}
+		return timeout - now.Sub(start)
 	}
-	return timeout - c.now().Sub(start)
+
+	// Unthrottled path: pure-idle connections time out at exact timeout; active
+	// data-frame uploads extend the idle deadline up to a bounded overall ceiling.
+	if !lastPayload.After(start) {
+		return 0
+	}
+	now := time.Now()
+	if progress != nil {
+		now = now.Add(-progress.TotalWait())
+	}
+	idleRemaining := timeout - now.Sub(lastPayload)
+	if idleRemaining <= 0 {
+		return 0
+	}
+	maxTotal := openAIWSUnthrottledUploadMaxTotal(timeout)
+	if maxTotal > 0 {
+		totalRemaining := maxTotal - now.Sub(start)
+		if totalRemaining <= 0 {
+			return 0
+		}
+		if totalRemaining < idleRemaining {
+			return totalRemaining
+		}
+	}
+	return idleRemaining
 }
 
 // openAIWSWireCountingTransport installs an openAIWSWireCounter on successful

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -566,7 +567,11 @@ func runUpstreamToClient(
 			// the adapter does not report relay_completed with an active turn.
 			if graceful && state.hasUnfinishedTurn() {
 				graceful = false
-				err = errors.New("upstream websocket closed before terminal event: " + err.Error())
+				if errors.Is(err, context.Canceled) {
+					err = errors.New("upstream websocket closed before terminal event: " + err.Error())
+				} else {
+					err = fmt.Errorf("upstream websocket closed before terminal event: %w", err)
+				}
 			}
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:           "read_upstream_failed",

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -791,4 +792,73 @@ func TestOpenAIWSConnPool_AcquireSkipsDirtyIdleConn(t *testing.T) {
 	require.NotEqual(t, firstID, second.ConnID(), "脏连接不应再被借出")
 	require.Len(t, dialer.dialed(), 2)
 	requireConnClosed(t, first.conn)
+}
+
+func TestOpenAIWSConnPool_BackgroundPingSweepLogLevels(t *testing.T) {
+	t.Run("already_closed_idle_conn_emits_no_warn", func(t *testing.T) {
+		sink, restore := captureStructuredLog(t)
+		defer restore()
+
+		fake := newOpenAIWSReaderLoopFakeConn()
+		conn := newOpenAIWSConn("rl_closed_before_ping", 315, fake, nil)
+		require.Eventually(t, func() bool { return fake.readers.Load() == 1 }, time.Second, 5*time.Millisecond)
+		pool, ap := newSweepTestPool(conn, 315)
+
+		conn.close()
+		requireConnClosed(t, conn)
+
+		pool.runBackgroundPingSweep()
+
+		requireInPool(t, ap, conn.id, false)
+		require.Zero(t, fake.pings.Load(), "已关闭连接不应再发起后台 ping")
+		require.False(t, sink.ContainsMessageAtLevel("conn_background_ping_evict", "warn"))
+	})
+
+	t.Run("conn_closed_during_ping_logs_info_not_warn", func(t *testing.T) {
+		sink, restore := captureStructuredLog(t)
+		defer restore()
+
+		fake := newOpenAIWSReaderLoopFakeConn()
+		fake.pingHold = make(chan struct{})
+		fake.pingErr = net.ErrClosed
+		conn := newOpenAIWSConn("rl_closed_during_ping", 316, fake, nil)
+		defer conn.close()
+		require.Eventually(t, func() bool { return fake.readers.Load() == 1 }, time.Second, 5*time.Millisecond)
+		pool, ap := newSweepTestPool(conn, 316)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pool.runBackgroundPingSweep()
+		}()
+		require.Eventually(t, func() bool { return fake.pinging.Load() == 1 }, time.Second, 5*time.Millisecond)
+		close(fake.pingHold)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("巡检未结束")
+		}
+
+		requireInPool(t, ap, conn.id, false)
+		require.True(t, sink.ContainsMessageAtLevel("conn_background_ping_evict", "info"))
+		require.False(t, sink.ContainsMessageAtLevel("conn_background_ping_evict", "warn"))
+	})
+
+	t.Run("open_idle_conn_ping_failure_still_logs_warn_and_evicts", func(t *testing.T) {
+		sink, restore := captureStructuredLog(t)
+		defer restore()
+
+		fake := newOpenAIWSReaderLoopFakeConn()
+		fake.pingErr = errors.New("pong lost")
+		conn := newOpenAIWSConn("rl_open_ping_fail", 317, fake, nil)
+		defer conn.close()
+		require.Eventually(t, func() bool { return fake.readers.Load() == 1 }, time.Second, 5*time.Millisecond)
+		pool, ap := newSweepTestPool(conn, 317)
+
+		pool.runBackgroundPingSweep()
+
+		requireInPool(t, ap, conn.id, false)
+		require.True(t, conn.isClosed())
+		require.True(t, sink.ContainsMessageAtLevel("conn_background_ping_evict", "warn"))
+	})
 }

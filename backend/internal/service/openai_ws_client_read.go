@@ -57,14 +57,15 @@ func readOpenAIWSClientMessageMetered(
 	if controlCtx == nil {
 		controlCtx = context.Background()
 	}
-	var idleClock *wsUploadIdleClock
-	if timeout > 0 {
-		idleClock = meter.trackUploadIdle(uploadrate.ProgressFromContext(controlCtx))
-	}
-
 	reader := openAIWSClientReaderFrom(controlCtx)
 	if reader == nil {
 		reader = &openAIWSClientReader{conn: conn, traffic: meter}
+	} else if meter == nil {
+		meter = reader.traffic
+	}
+	var idleClock *wsUploadIdleClock
+	if timeout > 0 {
+		idleClock = meter.trackUploadIdle(uploadrate.ProgressFromContext(controlCtx))
 	}
 	readDone := reader.peek()
 	defer func() { reader.pending = nil }()
@@ -111,7 +112,7 @@ func readOpenAIWSClientMessageMetered(
 	for {
 		select {
 		case result := <-readDone:
-			return result.messageType, result.payload, result.err
+			return result.messageType, result.payload, meter.normalizeReadError(result.err)
 		case <-timeoutStart:
 			startTimeout()
 		case <-timeoutCh:

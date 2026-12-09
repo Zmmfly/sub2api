@@ -2,7 +2,11 @@ package service
 
 import (
 	"bufio"
+	"compress/flate"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -253,7 +257,7 @@ func (t *OpenAIWSClientTraffic) markTurnReadEnd() {
 // Only a timed downstream read needs a payload clock. Install it before the
 // first reader starts, and reuse it across turns on the same connection.
 func (t *OpenAIWSClientTraffic) trackUploadIdle(p *uploadrate.Progress) *wsUploadIdleClock {
-	if t == nil || t.stats.wire == nil || p == nil {
+	if t == nil || t.stats.wire == nil {
 		return nil
 	}
 	read := &t.stats.wire.read
@@ -261,8 +265,44 @@ func (t *OpenAIWSClientTraffic) trackUploadIdle(p *uploadrate.Progress) *wsUploa
 	defer read.mu.Unlock()
 	if read.uploadIdle == nil {
 		read.uploadIdle = &wsUploadIdleClock{progress: p}
+	} else if p != nil {
+		read.uploadIdle.mu.Lock()
+		if read.uploadIdle.progress == nil {
+			read.uploadIdle.progress = p
+		}
+		read.uploadIdle.mu.Unlock()
 	}
 	return read.uploadIdle
+}
+
+func (t *OpenAIWSClientTraffic) wireReadError() error {
+	if t == nil || t.stats.wire == nil {
+		return nil
+	}
+	return t.stats.wire.wireReadErr()
+}
+
+// normalizeReadError compensates for coder/websocket@v1.8.14's msgReader.read
+// returning un-unmasked partial bytes to compress/flate on a mid-frame TCP
+// disconnect, which surfaces a misleading flate.CorruptInputError instead of
+// the underlying client EOF/reset. Genuine corrupt deflate payloads on a still-
+// open socket have wireReadErr == nil and pass through unchanged.
+func (t *OpenAIWSClientTraffic) normalizeReadError(err error) error {
+	if err == nil || t == nil {
+		return err
+	}
+	var corruptErr flate.CorruptInputError
+	if !errors.As(err, &corruptErr) {
+		return err
+	}
+	wireReadErr := t.wireReadError()
+	if wireReadErr == nil {
+		return err
+	}
+	if errors.Is(wireReadErr, io.EOF) {
+		return fmt.Errorf("failed to read compressed websocket frame: client disconnected before frame completed: %w", io.ErrUnexpectedEOF)
+	}
+	return fmt.Errorf("failed to read compressed websocket frame: client disconnected before frame completed: %w: %w", io.ErrUnexpectedEOF, wireReadErr)
 }
 
 func (t *OpenAIWSClientTraffic) mark() openAIWSClientTrafficMark {

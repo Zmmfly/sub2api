@@ -3148,7 +3148,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	clientReadLimit := service.ResolveOpenAIWSClientReadLimitBytes(h.cfg)
 	service.SetOpenAIWSClientMaxMessageBytesHeader(c.Writer.Header(), clientReadLimit)
 	wsConn, err := coderws.Accept(clientTraffic.WrapResponseWriter(c.Writer), c.Request, &coderws.AcceptOptions{
-		CompressionMode: coderws.CompressionContextTakeover,
+		CompressionMode: service.ResolveOpenAIWSClientCompressionMode(h.cfg),
 	})
 	if err != nil {
 		reqLog.Warn("openai.websocket_accept_failed",

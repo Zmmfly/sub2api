@@ -187,6 +187,10 @@ func TestOpenAIWSIngressEndedByClient_UpstreamNormalClosureIsNotClientClose(t *t
 			name: "passthrough_upstream_message",
 			err:  service.WrapOpenAIWSUpstreamError("upstream_message", fmt.Errorf("upstream closed: %w", normalClose), true),
 		},
+		{
+			name: "passthrough_mid_turn_normal_closure",
+			err:  service.WrapOpenAIWSUpstreamError("read_upstream", fmt.Errorf("upstream websocket closed before terminal event: %w", normalClose), true),
+		},
 	}
 
 	for _, tc := range cases {
@@ -325,10 +329,95 @@ func TestOpenAIResponsesWebSocket_UpstreamMidTurnNormalClosureClosesWith1011AndR
 			}
 
 			require.Equal(t, int32(1), upstreamConns.Load(), "mid-turn close after upstream frame must not retry")
-			require.NotEmpty(t, observedLogs.FilterMessage("openai.websocket_proxy_failed").All(),
+			proxyFailedLogs := observedLogs.FilterMessage("openai.websocket_proxy_failed").All()
+			require.NotEmpty(t, proxyFailedLogs,
 				"upstream mid-turn 1000 must log openai.websocket_proxy_failed")
+			require.Equal(t, "1000(StatusNormalClosure)", proxyFailedLogs[0].ContextMap()["close_status"],
+				"openai.websocket_proxy_failed must preserve upstream 1000 close_status for mode=%s", mode)
 			require.Empty(t, observedLogs.FilterMessage("openai.websocket_ingress_closed_normally").All(),
 				"upstream mid-turn 1000 must not log openai.websocket_ingress_closed_normally")
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocket_ClientCompressionModeConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		mode               string
+		wantDeflate        bool
+		wantNoContextParam bool
+	}{
+		{mode: "context_takeover", wantDeflate: true, wantNoContextParam: false},
+		{mode: "no_context_takeover", wantDeflate: true, wantNoContextParam: true},
+		{mode: "disabled", wantDeflate: false, wantNoContextParam: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			groupID := int64(4399)
+			cfg := &config.Config{}
+			cfg.RunMode = config.RunModeSimple
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.ClientCompressionMode = tc.mode
+			cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = 1
+
+			billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billingCacheSvc.Stop)
+			cache := &concurrencyCacheMock{
+				acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			}
+			h := &OpenAIGatewayHandler{
+				gatewayService:      &service.OpenAIGatewayService{},
+				billingCacheService: billingCacheSvc,
+				apiKeyService:       &service.APIKeyService{},
+				concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+				cfg:                 cfg,
+			}
+			apiKey := &service.APIKey{
+				ID: 1999, GroupID: &groupID,
+				User:  &service.User{ID: 1899, Status: service.StatusActive},
+				Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+			}
+
+			handlerDone := make(chan struct{})
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 2})
+				c.Next()
+			})
+			router.GET("/openai/v1/responses", func(c *gin.Context) {
+				defer close(handlerDone)
+				h.ResponsesWebSocket(c)
+			})
+			srv := httptest.NewServer(router)
+			t.Cleanup(srv.Close)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			conn, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{
+				CompressionMode: coderws.CompressionContextTakeover,
+			})
+			require.NoError(t, err)
+			ext := resp.Header.Get("Sec-WebSocket-Extensions")
+			if tc.wantDeflate {
+				require.Contains(t, ext, "permessage-deflate")
+			} else {
+				require.NotContains(t, ext, "permessage-deflate")
+			}
+			if tc.wantNoContextParam {
+				require.Contains(t, ext, "no_context_takeover")
+			} else {
+				require.NotContains(t, ext, "no_context_takeover")
+			}
+			_ = conn.Close(coderws.StatusNormalClosure, "done")
+			select {
+			case <-handlerDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for ResponsesWebSocket handler to exit")
+			}
 		})
 	}
 }

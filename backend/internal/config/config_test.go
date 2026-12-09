@@ -708,6 +708,9 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	if cfg.Gateway.OpenAIWS.IngressModeDefault != "ctx_pool" {
 		t.Fatalf("Gateway.OpenAIWS.IngressModeDefault = %q, want %q", cfg.Gateway.OpenAIWS.IngressModeDefault, "ctx_pool")
 	}
+	if cfg.Gateway.OpenAIWS.ClientCompressionMode != DefaultOpenAIWSClientCompressionMode {
+		t.Fatalf("Gateway.OpenAIWS.ClientCompressionMode = %q, want %q", cfg.Gateway.OpenAIWS.ClientCompressionMode, DefaultOpenAIWSClientCompressionMode)
+	}
 	if cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds != DefaultOpenAIWSClientFirstMessageTimeoutSeconds {
 		t.Fatalf(
 			"Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = %d, want %d",
@@ -730,6 +733,26 @@ func TestLoadOpenAIWSClientFirstMessageTimeoutFromEnv(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, 120, cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds)
+}
+
+func TestLoadOpenAIWSClientCompressionModeFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		envVal string
+	}{
+		{envVal: "context_takeover"},
+		{envVal: "no_context_takeover"},
+		{envVal: "disabled"},
+		{envVal: "off"},
+	} {
+		t.Run(tc.envVal, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_OPENAI_WS_CLIENT_COMPRESSION_MODE", tc.envVal)
+
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.envVal, cfg.Gateway.OpenAIWS.ClientCompressionMode)
+		})
+	}
 }
 
 func TestLoadOpenAIWSForceHTTPFromEnv(t *testing.T) {
@@ -2500,6 +2523,11 @@ func TestValidateConfig_OpenAIWSRules(t *testing.T) {
 			name:    "ingress_mode_default 必须为 off|ctx_pool|passthrough|http_bridge",
 			mutate:  func(c *Config) { c.Gateway.OpenAIWS.IngressModeDefault = "invalid" },
 			wantErr: "gateway.openai_ws.ingress_mode_default",
+		},
+		{
+			name:    "client_compression_mode 必须为 context_takeover|no_context_takeover|disabled|off",
+			mutate:  func(c *Config) { c.Gateway.OpenAIWS.ClientCompressionMode = "invalid" },
+			wantErr: "gateway.openai_ws.client_compression_mode",
 		},
 		{
 			name:    "payload_log_sample_rate 必须在 [0,1] 范围内",

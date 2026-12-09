@@ -1359,6 +1359,9 @@ func (c *UserMessageQueueConfig) GetEffectiveMode() string {
 // DefaultOpenAIWSClientFirstMessageTimeoutSeconds preserves the legacy ingress deadline.
 const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
 
+// DefaultOpenAIWSClientCompressionMode preserves permessage-deflate context takeover on ingress.
+const DefaultOpenAIWSClientCompressionMode = "context_takeover"
+
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
 type GatewayOpenAIWSConfig struct {
@@ -1366,9 +1369,13 @@ type GatewayOpenAIWSConfig struct {
 	ModeRouterV2Enabled bool `mapstructure:"mode_router_v2_enabled"`
 	// IngressModeDefault: ingress 默认模式（off/ctx_pool/passthrough/http_bridge）
 	IngressModeDefault string `mapstructure:"ingress_mode_default"`
-	// ClientFirstMessageTimeoutSeconds bounds the total time to read and decompress
-	// the first client response.create message after the WebSocket upgrade.
-	// With request throttling, active data-frame uploads get an idle deadline instead.
+	// ClientCompressionMode controls permessage-deflate negotiation on client WebSocket
+	// ingress connections (context_takeover|no_context_takeover|disabled|off).
+	ClientCompressionMode string `mapstructure:"client_compression_mode"`
+	// ClientFirstMessageTimeoutSeconds bounds the idle time while reading and
+	// decompressing the first client response.create message after the WebSocket
+	// upgrade. Active data-frame uploads extend the idle deadline (bounded by an
+	// overall total ceiling when request throttling is disabled).
 	ClientFirstMessageTimeoutSeconds int `mapstructure:"client_first_message_timeout_seconds"`
 	// IngressInterTurnIdleTimeoutSeconds bounds the time a client may remain idle
 	// between completed ingress turns. Zero disables this protection.
@@ -2564,6 +2571,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.enabled", true)
 	viper.SetDefault("gateway.openai_ws.mode_router_v2_enabled", false)
 	viper.SetDefault("gateway.openai_ws.ingress_mode_default", "ctx_pool")
+	viper.SetDefault("gateway.openai_ws.client_compression_mode", DefaultOpenAIWSClientCompressionMode)
 	viper.SetDefault("gateway.openai_ws.client_first_message_timeout_seconds", DefaultOpenAIWSClientFirstMessageTimeoutSeconds)
 	viper.SetDefault("gateway.openai_ws.ingress_inter_turn_idle_timeout_seconds", 300)
 	viper.SetDefault("gateway.openai_ws.max_ingress_connections_per_api_key", 64)
@@ -3700,6 +3708,13 @@ func (c *Config) Validate() error {
 			slog.Warn("gateway.openai_ws.ingress_mode_default is deprecated, treating as ctx_pool; please update to off|ctx_pool|passthrough|http_bridge", "value", mode)
 		default:
 			return fmt.Errorf("gateway.openai_ws.ingress_mode_default must be one of off|ctx_pool|passthrough|http_bridge")
+		}
+	}
+	if mode := strings.ToLower(strings.TrimSpace(c.Gateway.OpenAIWS.ClientCompressionMode)); mode != "" {
+		switch mode {
+		case "context_takeover", "no_context_takeover", "disabled", "off":
+		default:
+			return fmt.Errorf("gateway.openai_ws.client_compression_mode must be one of context_takeover|no_context_takeover|disabled|off")
 		}
 	}
 	if mode := strings.ToLower(strings.TrimSpace(c.Gateway.OpenAIWS.StoreDisabledConnMode)); mode != "" {

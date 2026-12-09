@@ -280,37 +280,43 @@ func TestRequestUploadWebSocketTracksLiveSettingsAndUserEdits(t *testing.T) {
 }
 
 func TestRequestUploadWebSocketDisabledKeepsFirstMessageDeadline(t *testing.T) {
-	const idle = 450 * time.Millisecond
+	const idle = 300 * time.Millisecond
 	settings := service.NewSettingService(fakeSettingRepo{}, &config.Config{})
 	server := wsThrottleConfiguredServer(t, nil, nil, settings, true, idle, func() (int, int) { return 1, 1 })
-	conn, reader := wsThrottleRawDial(t, server, "websocket", nil)
-	// A client can make progress on one partial frame while the feature is
-	// disabled, but the pre-existing first complete message deadline still runs.
-	_, err := conn.Write([]byte{0x81, 0x80 | 100, 1, 2, 3, 4})
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(45 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, err := conn.Write([]byte{0x44}); err != nil {
-					return
-				}
+
+	t.Run("pure_idle_still_hits_first_message_deadline", func(t *testing.T) {
+		_, reader := wsThrottleRawDial(t, server, "websocket", nil)
+		start := time.Now()
+		wsThrottleReadTimeoutClose(t, reader)
+		elapsed := time.Since(start)
+		require.Greater(t, elapsed, idle-100*time.Millisecond)
+		require.Less(t, elapsed, idle+400*time.Millisecond)
+	})
+
+	t.Run("active_partial_frame_upload_extends_idle_deadline", func(t *testing.T) {
+		conn, reader := wsThrottleRawDial(t, server, "websocket", nil)
+		// Send a 10-byte masked text frame over ~450ms (> 300ms idle) to verify
+		// active unthrottled uploads reset the idle timer and complete cleanly.
+		mask := [4]byte{1, 2, 3, 4}
+		payload := []byte("0123456789")
+		_, err := conn.Write([]byte{0x81, 0x80 | byte(len(payload)), mask[0], mask[1], mask[2], mask[3]})
+		require.NoError(t, err)
+		for i, b := range payload {
+			if i > 0 {
+				time.Sleep(45 * time.Millisecond)
 			}
+			_, err = conn.Write([]byte{b ^ mask[i%4]})
+			require.NoError(t, err)
 		}
-	}()
-	defer func() { cancel(); <-done }()
-	start := time.Now()
-	wsThrottleReadTimeoutClose(t, reader)
-	elapsed := time.Since(start)
-	require.Greater(t, elapsed, idle-120*time.Millisecond)
-	require.Less(t, elapsed, idle+400*time.Millisecond)
+		var hdr [2]byte
+		_, err = io.ReadFull(reader, hdr[:])
+		require.NoError(t, err)
+		require.Equal(t, byte(0x81), hdr[0])
+		got := make([]byte, int(hdr[1]))
+		_, err = io.ReadFull(reader, got)
+		require.NoError(t, err)
+		require.Equal(t, payload, got)
+	})
 }
 
 func TestRequestUploadWebSocketKeepaliveDoesNotReplaceClientMessage(t *testing.T) {

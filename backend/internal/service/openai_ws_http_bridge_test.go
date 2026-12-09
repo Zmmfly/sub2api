@@ -31,6 +31,30 @@ func TestResolveOpenAIWSClientFirstMessageTimeout(t *testing.T) {
 	require.Equal(t, 120*time.Second, ResolveOpenAIWSClientFirstMessageTimeout(cfg))
 }
 
+func TestResolveOpenAIWSClientCompressionMode(t *testing.T) {
+	require.Equal(t, coderws.CompressionContextTakeover, ResolveOpenAIWSClientCompressionMode(nil))
+
+	cases := []struct {
+		mode string
+		want coderws.CompressionMode
+	}{
+		{"", coderws.CompressionContextTakeover},
+		{"context_takeover", coderws.CompressionContextTakeover},
+		{" CONTEXT_TAKEOVER ", coderws.CompressionContextTakeover},
+		{"no_context_takeover", coderws.CompressionNoContextTakeover},
+		{"No_Context_Takeover", coderws.CompressionNoContextTakeover},
+		{"disabled", coderws.CompressionDisabled},
+		{"off", coderws.CompressionDisabled},
+		{" OFF ", coderws.CompressionDisabled},
+		{"unknown", coderws.CompressionContextTakeover},
+	}
+	for _, tc := range cases {
+		cfg := &config.Config{}
+		cfg.Gateway.OpenAIWS.ClientCompressionMode = tc.mode
+		require.Equal(t, tc.want, ResolveOpenAIWSClientCompressionMode(cfg), "mode=%q", tc.mode)
+	}
+}
+
 func TestPrepareOpenAIWSHTTPBridgeBodyStripsWSFields(t *testing.T) {
 	body, err := prepareOpenAIWSHTTPBridgeBody(nil, []byte(`{"type":"response.create","generate":true,"model":"gpt-5","stream":false,"previous_response_id":"resp_prev","input":"hi","sequence":900719925474099312345}`))
 	require.NoError(t, err)

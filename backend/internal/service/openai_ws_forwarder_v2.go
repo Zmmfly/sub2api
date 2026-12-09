@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -621,13 +622,17 @@ readLoop:
 		if eventType == "" {
 			continue
 		}
-		responseModelObserver.ObserveOpenAI(message, eventType)
 		eventCount++
 		if firstEventType == "" {
 			firstEventType = eventType
 		}
 		lastEventType = eventType
 
+		// The upstream account snapshot must not enter the SSE preamble buffer.
+		if eventType == openai.CodexRateLimitsEventType {
+			continue
+		}
+		responseModelObserver.ObserveOpenAI(message, eventType)
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
 		}

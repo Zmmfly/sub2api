@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -71,8 +72,8 @@ func (c *openAIWSTTFTModeConn) WriteFrame(ctx context.Context, _ coderws.Message
 }
 
 // openAIWSTTFTModeTestTurn replays a reasoning turn: the reasoning item is
-// announced shortly after the out-of-band codex.* frame, the first delta only
-// arrives after the reasoning ends.
+// announced shortly after the upstream quota snapshot, and the first delta
+// only arrives after the reasoning ends.
 func openAIWSTTFTModeTestTurn(responseID string, startDelay, reasoningDelay time.Duration) []openAIWSTTFTModeTestEvent {
 	return []openAIWSTTFTModeTestEvent{
 		{startDelay, `{"type":"response.created","response":{"id":"` + responseID + `","model":"gpt-5.4"}}`},
@@ -86,14 +87,14 @@ func openAIWSTTFTModeTestTurn(responseID string, startDelay, reasoningDelay time
 
 // openAIWSTTFTModeHTTPExpectedMs is the first-token time the SSE path would
 // report for the same events: the delay up to the first event that
-// openAIStreamDataStartsTTFT accepts. codex.* frames only exist on WebSocket.
+// openAIStreamDataStartsTTFT accepts. The quota snapshot is WebSocket-only.
 func openAIWSTTFTModeHTTPExpectedMs(t *testing.T, events []openAIWSTTFTModeTestEvent, mode string) time.Duration {
 	t.Helper()
 	var elapsed time.Duration
 	for _, event := range events {
 		elapsed += event.delay
 		eventType := gjson.Get(event.payload, "type").String()
-		if strings.HasPrefix(eventType, "codex.") {
+		if eventType == openai.CodexRateLimitsEventType {
 			continue
 		}
 		if openAIStreamDataStartsTTFT(event.payload, eventType, false, mode) {
@@ -218,7 +219,9 @@ func runOpenAIWSPassthroughTTFTModeCase(t *testing.T, mode string, clientDelay t
 			_, message, readErr := clientConn.Read(readCtx)
 			cancelRead()
 			require.NoError(t, readErr)
-			if gjson.GetBytes(message, "type").String() == "response.completed" {
+			eventType := gjson.GetBytes(message, "type").String()
+			require.NotEqual(t, openai.CodexRateLimitsEventType, eventType, "upstream quota snapshots must not reach the client")
+			if eventType == "response.completed" {
 				break
 			}
 		}

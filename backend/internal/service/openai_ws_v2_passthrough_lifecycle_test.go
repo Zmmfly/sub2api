@@ -211,6 +211,78 @@ func startPassthroughLifecycleServerWithHooks(
 	return server, serverErr
 }
 
+func TestPassthroughLifecycle_CodexRateLimitsSnapshotPreservesFirstTurnFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := newStagedPassthroughConn()
+	account := passthroughLifecycleAccount()
+	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	svc.accountRepo = repo
+	svc.rateLimitService = &RateLimitService{accountRepo: repo}
+
+	server, serverErr := startPassthroughLifecycleServer(t, controlCtx, svc, account)
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+	const snapshot = `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":100}}}`
+	upstream.Send(snapshot)
+	upstream.frames <- stagedPassthroughFrame{messageType: coderws.MessageBinary, payload: []byte(snapshot)}
+	resetAt := time.Now().Add(90 * time.Minute).Unix()
+	rateLimit := fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt)
+	upstream.Send(rateLimit)
+
+	select {
+	case err := <-serverErr:
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+		require.JSONEq(t, rateLimit, string(failoverErr.ResponseBody))
+		var turnErr *openAIWSIngressTurnError
+		require.ErrorAs(t, err, &turnErr)
+		require.False(t, turnErr.wroteDownstream)
+	case <-time.After(3 * time.Second):
+		t.Fatal("first-turn rate limit did not return a failover error")
+	}
+	require.Len(t, repo.rateLimitCalls, 1)
+	require.WithinDuration(t, time.Unix(resetAt, 0), repo.rateLimitCalls[0], 2*time.Second)
+}
+
+func TestPassthroughLifecycle_CodexRateLimitsSnapshotPreventsProtocolCloseReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	httpUpstream := &httpUpstreamRecorder{err: errors.New("unexpected HTTP bridge replay")}
+	svc.httpUpstream = httpUpstream
+
+	server, serverErr := startPassthroughLifecycleServer(t, controlCtx, svc, passthroughLifecycleAccount())
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	upstream.Send(`{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":10}}}`)
+	upstream.Fail(coderws.CloseError{Code: coderws.StatusProtocolError})
+
+	_, err := readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
+	require.Equal(t, coderws.StatusInternalError, coderws.CloseStatus(err), "the client should get a failure close and no snapshot")
+	select {
+	case err := <-serverErr:
+		var turnErr *openAIWSIngressTurnError
+		require.ErrorAs(t, err, &turnErr)
+		require.Equal(t, "read_upstream", turnErr.stage)
+		require.False(t, turnErr.wroteDownstream)
+		require.Equal(t, coderws.StatusProtocolError, coderws.CloseStatus(err))
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream protocol close did not terminate passthrough")
+	}
+	require.Empty(t, httpUpstream.requests, "the initial turn must not replay over the HTTP bridge")
+}
+
 func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())
@@ -241,6 +313,7 @@ func TestPassthroughLifecycle_LaterTurnPreOutputRateLimitRequestsReconnect(t *te
 	secondRequest := requirePassthroughUpstreamWrite(t, upstream, time.Second)
 	require.Equal(t, "response.create", gjson.GetBytes(secondRequest, "type").String())
 
+	upstream.Send(`{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":100}}}`)
 	resetAt := time.Now().Add(90 * time.Minute).Unix()
 	upstream.Send(fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt))
 	_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)

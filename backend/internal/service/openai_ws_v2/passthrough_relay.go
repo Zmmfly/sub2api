@@ -15,6 +15,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -68,6 +69,8 @@ type RelayExit struct {
 	Err             error
 	Graceful        bool
 	WroteDownstream bool
+	// SawUpstreamFrame includes filtered frames, which are not downstream output.
+	SawUpstreamFrame bool
 }
 
 type RelayOptions struct {
@@ -107,6 +110,7 @@ type relayState struct {
 	usage                   Usage
 	turnUsage               Usage
 	turnWroteDownstream     atomic.Bool
+	sawUpstreamFrame        atomic.Bool
 	requestModelMu          sync.RWMutex
 	requestModel            string
 	pendingTurnStart        atomic.Pointer[time.Time]
@@ -343,10 +347,11 @@ func Relay(
 	})
 	if options.BeforeRelayCancel != nil {
 		options.BeforeRelayCancel(RelayExit{
-			Stage:           firstExit.stage,
-			Err:             firstExit.err,
-			Graceful:        firstExit.graceful,
-			WroteDownstream: firstExit.wroteDownstream,
+			Stage:            firstExit.stage,
+			Err:              firstExit.err,
+			Graceful:         firstExit.graceful,
+			WroteDownstream:  firstExit.wroteDownstream,
+			SawUpstreamFrame: state.sawUpstreamFrame.Load(),
 		})
 	}
 	combinedWroteDownstream := firstExit.wroteDownstream
@@ -381,6 +386,7 @@ func Relay(
 	// fallback. Join the reader before touching relayState or firing the final
 	// turn callback; otherwise a late read can race Relay's result settlement.
 	<-upstreamDone
+	sawUpstreamFrame := state.sawUpstreamFrame.Load()
 
 	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
 	enrichResult(&result, state, nowFn().Sub(startAt))
@@ -413,9 +419,10 @@ func Relay(
 			Error:           relayErrorString(exitErr),
 		})
 		return result, &RelayExit{
-			Stage:           stage,
-			Err:             exitErr,
-			WroteDownstream: combinedWroteDownstream,
+			Stage:            stage,
+			Err:              exitErr,
+			WroteDownstream:  combinedWroteDownstream,
+			SawUpstreamFrame: sawUpstreamFrame,
 		}
 	}
 	if firstExit.graceful && (!hasSecondExit || secondExit.graceful) {
@@ -436,9 +443,10 @@ func Relay(
 			Error:           relayErrorString(firstExit.err),
 		})
 		return result, &RelayExit{
-			Stage:           firstExit.stage,
-			Err:             firstExit.err,
-			WroteDownstream: combinedWroteDownstream,
+			Stage:            firstExit.stage,
+			Err:              firstExit.err,
+			WroteDownstream:  combinedWroteDownstream,
+			SawUpstreamFrame: sawUpstreamFrame,
 		}
 	}
 	if hasSecondExit && !secondExit.graceful {
@@ -450,9 +458,10 @@ func Relay(
 			Error:           relayErrorString(secondExit.err),
 		})
 		return result, &RelayExit{
-			Stage:           secondExit.stage,
-			Err:             secondExit.err,
-			WroteDownstream: combinedWroteDownstream,
+			Stage:            secondExit.stage,
+			Err:              secondExit.err,
+			WroteDownstream:  combinedWroteDownstream,
+			SawUpstreamFrame: sawUpstreamFrame,
 		}
 	}
 	if options.FirstMessageSent {
@@ -575,6 +584,17 @@ func runUpstreamToClient(
 			return
 		}
 		markActivity()
+		if state != nil && !state.sawUpstreamFrame.Load() {
+			state.sawUpstreamFrame.Store(true)
+		}
+		var eventType string
+		if msgType == coderws.MessageText || msgType == coderws.MessageBinary {
+			eventType = strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			if eventType == openai.CodexRateLimitsEventType && gjson.ValidBytes(payload) {
+				// The upstream account's quota snapshot is not a client event.
+				continue
+			}
+		}
 		if beforeWriteClient != nil {
 			wroteDownstreamInTurn := wroteDownstream
 			if state != nil {
@@ -600,7 +620,6 @@ func runUpstreamToClient(
 		observedEvent := observedUpstreamEvent{}
 		switch msgType {
 		case coderws.MessageText:
-			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			if shouldFinalizePendingBareError(state, payload, eventType) {
 				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
 			}
@@ -610,7 +629,7 @@ func runUpstreamToClient(
 			// terminal still settles relay lifecycle. Otherwise the pending-turn
 			// disconnect guard would turn an already-delivered terminal into a false
 			// missing-terminal failure when the upstream closes normally.
-			if isTerminalEvent(strings.TrimSpace(gjson.GetBytes(payload, "type").String())) {
+			if isTerminalEvent(eventType) {
 				state.consumePendingTurnStartedAt()
 				openAIWSRelayDiscardActiveTurnTiming(state)
 			}

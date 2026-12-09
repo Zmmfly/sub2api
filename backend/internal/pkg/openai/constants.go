@@ -62,6 +62,10 @@ const DefaultTestModel = "gpt-5.4"
 // CodexUsageProbeModel is the model used for OAuth Codex usage probes.
 const CodexUsageProbeModel = "codex-auto-review"
 
+// CodexRateLimitsEventType identifies an upstream account's quota snapshot,
+// not a Responses turn's token usage or a request-level rate-limit error.
+const CodexRateLimitsEventType = "codex.rate_limits"
+
 // DefaultInstructions default instructions for non-Codex CLI requests.
 // 内容为真实 Codex CLI 的 GPT-5-Codex base prompt（codex 系模型默认）。
 //

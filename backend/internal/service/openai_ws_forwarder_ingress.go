@@ -1140,6 +1140,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		clientTraffic.beginLeaseTurnTraffic(lease)
 		turnStart := time.Now()
 		wroteDownstream := false
+		sawQuotaSnapshot := false
 		upstreamPayload := payload
 		if account.UsesOpenAICodexProtocol() {
 			// 与 HTTP 路径 applyCodexOAuthTransform 对齐：codex 后端只收列表形式的 input，
@@ -1203,8 +1204,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
 				lease.MarkBroken()
+				stage := "read_upstream"
+				if sawQuotaSnapshot && !wroteDownstream {
+					// Hiding a received event must not make an ambiguous read failure replayable.
+					stage = "read_upstream_after_event"
+				}
 				return nil, wrapOpenAIWSIngressTurnError(
-					"read_upstream",
+					stage,
 					fmt.Errorf("read upstream websocket event: %w", readErr),
 					wroteDownstream,
 				)
@@ -1214,16 +1220,21 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
-			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
-			if responseID == "" && eventResponseID != "" {
-				responseID = eventResponseID
-			}
 			if eventType != "" {
 				eventCount++
 				if firstEventType == "" {
 					firstEventType = eventType
 				}
 				lastEventType = eventType
+			}
+			// Count the quota snapshot as upstream protocol evidence, not client output.
+			if eventType == openai.CodexRateLimitsEventType {
+				sawQuotaSnapshot = true
+				continue
+			}
+			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
+			if responseID == "" && eventResponseID != "" {
+				responseID = eventResponseID
 			}
 			if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)

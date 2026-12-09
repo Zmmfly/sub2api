@@ -20,6 +20,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -1286,7 +1287,7 @@ func openAIStreamEventIsMetadata(eventType string) bool {
 	// Queuing and moderation metadata do not commit model output or disarm the
 	// first-output timeout; a following overload must remain safe to retry.
 	case "response.created", "response.queued", "response.in_progress", "response.metadata",
-		"codex.rate_limits", "codex.response.metadata", "keepalive":
+		openai.CodexRateLimitsEventType, "codex.response.metadata", "keepalive":
 		return true
 	default:
 		return false

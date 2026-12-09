@@ -144,13 +144,22 @@ func TestProxyOpenAIWSHTTPBridgeTurnAPIKeyAdaptsClientTools(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	sse := strings.Join([]string{
+		// The restorer would rewrite the private SSE name to response.metadata.
+		`event: codex.rate_limits`,
+		`data: {"type":"response.metadata","rate_limits":{"primary":{}}}`,
+		`data: {"rate_limits":{"secondary":{}}}`,
+		``,
 		`data: {"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"type":"function_call","id":"item_exec","call_id":"call_exec","name":"exec","status":"in_progress"}}`,
 		``,
 		`data: {"type":"response.function_call_arguments.done","sequence_number":1,"output_index":0,"item_id":"item_exec","call_id":"call_exec","name":"exec","arguments":"{\"input\":\"pwd\"}"}`,
 		``,
-		`data: {"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"type":"function_call","id":"item_exec","call_id":"call_exec","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"}}`,
+		// The restorer splits concatenated documents; retain the tool event
+		// and completion on either side of the private event.
+		`data: {"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"type":"function_call","id":"item_exec","call_id":"call_exec","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"}}` +
+			`{"type":"codex.rate_limits","rate_limits":{"primary":{}}}`,
 		``,
-		`data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_tools","status":"completed","output":[{"type":"function_call","id":"item_exec","call_id":"call_exec","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":1}}}`,
+		`data: {"type":"codex.rate_limits","rate_limits":{"secondary":{}}}` +
+			`{"type":"response.completed","sequence_number":3,"response":{"id":"resp_tools","status":"completed","output":[{"type":"function_call","id":"item_exec","call_id":"call_exec","name":"exec","arguments":"{\"input\":\"pwd\"}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":1}}}`,
 		``,
 	}, "\n")
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
@@ -196,6 +205,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnAPIKeyAdaptsClientTools(t *testing.T) {
 
 	var outputDone, completed []byte
 	for _, event := range events {
+		require.False(t, gjson.GetBytes(event, "rate_limits").Exists(), "%s", event)
 		switch gjson.GetBytes(event, "type").String() {
 		case "response.output_item.done":
 			outputDone = event
@@ -934,9 +944,10 @@ func TestProxyOpenAIWSHTTPBridgeTurnSSEErrorFailoverSafety(t *testing.T) {
 		t.Run(fmt.Sprintf("turn_%d", turn), func(t *testing.T) {
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
+				Header:     http.Header{"Retry-After": []string{"30"}},
 				Body: io.NopCloser(strings.NewReader(
-					"data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"limited\"}}\n\n",
+					"data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{}}\n\n" +
+						"event: error\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"limited\"}}\n\n",
 				)),
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
@@ -961,6 +972,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnSSEErrorFailoverSafety(t *testing.T) {
 			require.Nil(t, result)
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+			require.Equal(t, "30", failoverErr.ResponseHeaders.Get("Retry-After"))
 			require.Empty(t, writes)
 		})
 	}
@@ -1520,18 +1532,32 @@ func TestOpenAIWSHTTPBridgeRelaysSSEFramesAsWebSocketMessages(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	sseBody := strings.Join([]string{
+		// The private event must not inform the turn's response ID or model.
+		`event: codex.rate_limits`,
+		`data: {"id":"quota_snapshot","model":"quota_model","rate_limits":{}}`,
+		`data: {"rate_limits":{"secondary":{}}}`,
+		"",
 		`data: {"type":"response.created","response":{"id":"resp_bridge","model":"gpt-5"}}`,
+		"",
+		`event: codex.response.metadata`,
+		`data: {"type":"codex.rate_limits","rate_limits":{"primary":{}}}`,
+		`data: {"metadata":{"route":"test"}}`, // A JSON-only match drops just its data line.
 		"",
 		`data: {"type":"response.output_text.delta","response":{"id":"resp_bridge"},"delta":"ok"}`,
 		"",
+		`event: codex.rate_limits`,
+		`data: {"type":"response.metadata","rate_limits":{"secondary":{}}}`, // The SSE name also matches independently.
+		"",
+		`data: {"type":"codex.rate_limits","rate_limits":{"primary":{}}}`,
 		`data: {"type":"response.completed","response":{"id":"resp_bridge","model":"gpt-5","usage":{"input_tokens":3,"output_tokens":2}}}`,
 		"",
 	}, "\n")
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
 		Header: http.Header{
-			"Content-Type": []string{"text/event-stream"},
-			"x-request-id": []string{"rid_bridge"},
+			"Content-Type":                 []string{"text/event-stream"},
+			"X-Request-Id":                 []string{"rid_bridge"},
+			"X-Codex-Primary-Used-Percent": []string{"21"},
 		},
 		Body: io.NopCloser(strings.NewReader(sseBody)),
 	}}
@@ -1617,21 +1643,29 @@ func TestOpenAIWSHTTPBridgeRelaysSSEFramesAsWebSocketMessages(t *testing.T) {
 		return event
 	}
 
-	created := readEvent()
+	require.Equal(t, "response.created", gjson.GetBytes(readEvent(), "type").String())
+	metadata := readEvent()
+	require.Equal(t, "codex.response.metadata", gjson.GetBytes(metadata, "type").String())
+	require.Equal(t, "test", gjson.GetBytes(metadata, "metadata.route").String())
 	delta := readEvent()
-	completed := readEvent()
-
-	require.Equal(t, "response.created", gjson.GetBytes(created, "type").String())
 	require.Equal(t, "response.output_text.delta", gjson.GetBytes(delta, "type").String())
+	require.Equal(t, "ok", gjson.GetBytes(delta, "delta").String())
+	completed := readEvent()
 	require.Equal(t, "response.completed", gjson.GetBytes(completed, "type").String())
+	require.EqualValues(t, 3, gjson.GetBytes(completed, "response.usage.input_tokens").Int())
+	require.EqualValues(t, 2, gjson.GetBytes(completed, "response.usage.output_tokens").Int())
 
 	select {
 	case bridge := <-resultCh:
 		require.NoError(t, bridge.err)
 		require.NotNil(t, bridge.result)
 		require.Equal(t, "resp_bridge", bridge.result.RequestID)
+		require.Equal(t, "gpt-5", bridge.result.UpstreamResponseModel)
+		require.False(t, bridge.result.UpstreamResponseModelConflict)
 		require.Equal(t, 3, bridge.result.Usage.InputTokens)
 		require.Equal(t, 2, bridge.result.Usage.OutputTokens)
+		require.Equal(t, "rid_bridge", bridge.result.ResponseHeaders.Get("X-Request-Id"))
+		require.Equal(t, "21", bridge.result.ResponseHeaders.Get("X-Codex-Primary-Used-Percent"))
 		require.True(t, bridge.result.OpenAIWSMode)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for bridge result")

@@ -274,6 +274,88 @@ func TestRelay_BasicRelayAndUsage(t *testing.T) {
 	require.JSONEq(t, `{"type":"response.completed","response":{"id":"resp_123","usage":{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`, string(clientWrites[0].payload))
 }
 
+func TestRelay_FiltersOnlyCodexRateLimitsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	snapshot := `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":27}}}`
+	forwarded := []passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"rate_limits.updated","rate_limits":[]}`)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"codex.other_metadata","data":{"type":"codex.rate_limits"}}`)},
+		{msgType: coderws.MessageBinary, payload: []byte(snapshot + "\x00\x01")},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.completed","response":{"id":"resp_ok","usage":{"input_tokens":7,"output_tokens":3}}}`)},
+	}
+	upstream := newPassthroughTestFrameConn(append([]passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: []byte(snapshot)},
+		{msgType: coderws.MessageBinary, payload: []byte(snapshot)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":" codex.rate_limits "}`)},
+	}, forwarded...), true)
+	client := newPassthroughTestFrameConn(nil, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var inspected, beforeWrite, afterWrite int
+	var turns []RelayTurnResult
+	result, exit := Relay(ctx, client, upstream, []byte(`{"type":"response.create","model":"gpt-5.4"}`), RelayOptions{
+		StartClientAfterFirstDownstream: true,
+		BeforeWriteClient: func(coderws.MessageType, []byte, bool) error {
+			inspected++
+			return nil
+		},
+		BeforeClientWrite: func(coderws.MessageType, []byte) { beforeWrite++ },
+		AfterClientWrite:  func(coderws.MessageType, []byte, error) { afterWrite++ },
+		IsFirstTokenEvent: func(_ string, payload []byte) bool { return string(payload) == snapshot },
+		OnTurnComplete:    func(turn RelayTurnResult) { turns = append(turns, turn) },
+	})
+	require.Nil(t, exit)
+	require.Equal(t, forwarded, client.Writes())
+	require.Equal(t, len(forwarded), inspected)
+	require.Equal(t, len(forwarded), beforeWrite)
+	require.Equal(t, len(forwarded), afterWrite)
+	require.Equal(t, int64(len(forwarded)), result.UpstreamToClientFrames)
+	require.Zero(t, result.DroppedDownstreamFrames)
+	require.Nil(t, result.FirstTokenMs, "the account snapshot must not reach the turn observer")
+	require.Len(t, turns, 1)
+	require.Equal(t, "resp_ok", turns[0].RequestID)
+	require.Equal(t, Usage{InputTokens: 7, OutputTokens: 3}, turns[0].Usage)
+	require.Equal(t, turns[0].Usage, result.Usage)
+}
+
+func TestRelay_CodexRateLimitsSnapshotDoesNotOpenClientReadGate(t *testing.T) {
+	t.Parallel()
+
+	baseClient := newPassthroughTestFrameConn(nil, false)
+	client := &readStartSpyFrameConn{base: baseClient, started: make(chan struct{})}
+	upstream := &eofReplacementFrameConn{
+		FrameConn: newPassthroughTestFrameConn([]passthroughTestFrame{
+			{msgType: coderws.MessageText, payload: []byte(`{"type":"codex.rate_limits"}`)},
+		}, true),
+		err: coderws.CloseError{Code: coderws.StatusProtocolError},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var beforeCancel RelayExit
+	result, exit := Relay(ctx, client, upstream, []byte(`{"type":"response.create","model":"gpt-5.4"}`), RelayOptions{
+		StartClientAfterFirstDownstream: true,
+		BeforeRelayCancel:               func(exit RelayExit) { beforeCancel = exit },
+	})
+	require.NotNil(t, exit)
+	require.Equal(t, "read_upstream", exit.Stage)
+	require.Equal(t, coderws.StatusProtocolError, coderws.CloseStatus(exit.Err))
+	require.True(t, exit.SawUpstreamFrame)
+	require.True(t, beforeCancel.SawUpstreamFrame)
+	require.False(t, exit.WroteDownstream)
+	require.False(t, beforeCancel.WroteDownstream)
+	require.Zero(t, result.UpstreamToClientFrames)
+	require.Zero(t, result.DroppedDownstreamFrames)
+	require.Empty(t, baseClient.Writes())
+	select {
+	case <-client.started:
+		t.Fatal("client reader started without a downstream write")
+	default:
+	}
+}
+
 func TestRelay_FunctionCallOutputBytesPreserved(t *testing.T) {
 	t.Parallel()
 
@@ -404,6 +486,7 @@ func TestRelay_ClientDisconnect_DrainCapturesLateUsage(t *testing.T) {
 
 	clientConn := newPassthroughTestFrameConn(nil, true)
 	upstreamBase := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"codex.rate_limits"}`)},
 		{
 			msgType: coderws.MessageText,
 			payload: []byte(`{"type":"response.completed","response":{"id":"resp_drain","usage":{"input_tokens":6,"output_tokens":4,"input_tokens_details":{"cached_tokens":1}}}}`),

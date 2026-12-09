@@ -234,6 +234,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 	require.Nil(t, result)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Nil(t, upstream.lastReq, "WS 握手 429 不应回退到同账号 HTTP")
+	require.Empty(t, rec.Header().Get("x-codex-primary-used-percent"), "upstream handshake quota stays server-side")
 	require.Len(t, repo.rateLimitCalls, 1)
 	require.NotEmpty(t, repo.updateExtra, "握手 429 的 x-codex 头应立即落库")
 	require.Contains(t, repo.updateExtra[0], "codex_usage_updated_at")
@@ -300,14 +301,16 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
 	resetAt := time.Now().Add(90 * time.Minute).Unix()
+	limitEvent := `{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":PLACEHOLDER}}`
 	captureConn := &openAIWSCaptureConn{
 		events: [][]byte{
-			[]byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":PLACEHOLDER}}`),
+			[]byte(openAIWSQuotaSnapshotTestEvent),
+			[]byte(strings.ReplaceAll(limitEvent, "PLACEHOLDER", strconv.FormatInt(resetAt, 10))),
 		},
 	}
-	captureConn.events[0] = []byte(strings.ReplaceAll(string(captureConn.events[0]), "PLACEHOLDER", strconv.FormatInt(resetAt, 10)))
 	captureDialer := &openAIWSCaptureDialer{conn: captureConn}
 	pool := newOpenAIWSConnPool(cfg)
+	defer pool.Close()
 	pool.setClientDialerForTest(captureDialer)
 
 	account := Account{

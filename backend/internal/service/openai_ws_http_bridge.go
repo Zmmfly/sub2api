@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -448,6 +450,62 @@ func buildOpenAIWSHTTPBridgeFailedEvent(responseID, model string, createdAt int6
 	return body
 }
 
+// The direct bridge treats each data line as a message, but an explicit SSE
+// event name applies to the rest of its frame. A JSON-only match drops just
+// that line, leaving other data lines and any public SSE event name intact.
+type openAIWSHTTPBridgeSSEFilter struct {
+	skipFrame bool
+}
+
+func (f *openAIWSHTTPBridgeSSEFilter) dropLine(line []byte, beforeToolRestore bool) bool {
+	if f.skipFrame {
+		f.skipFrame = len(bytes.TrimSpace(line)) != 0
+		return f.skipFrame
+	}
+	if event, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+		f.skipFrame = string(bytes.TrimSpace(event)) == openai.CodexRateLimitsEventType
+		return f.skipFrame
+	}
+	if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+		data = bytes.TrimSpace(data)
+		if strings.TrimSpace(gjson.GetBytes(data, "type").String()) == openai.CodexRateLimitsEventType {
+			// Don't discard other JSON documents on the same line. The tool
+			// restorer splits recoverable concatenations before the final scan.
+			return !beforeToolRestore || gjson.ValidBytes(data)
+		}
+	}
+	return false
+}
+
+// With client tool restoration, filter the raw SSE first: the restorer may
+// rewrite event names from JSON types and resequence the payloads it sees.
+type openAIWSHTTPBridgeFilteredBody struct {
+	io.Closer
+	reader  *boundedSSELineReader
+	filter  openAIWSHTTPBridgeSSEFilter
+	pending []byte
+	readErr error
+}
+
+func (b *openAIWSHTTPBridgeFilteredBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for len(b.pending) == 0 && b.readErr == nil {
+		line, err := b.reader.ReadLine()
+		b.readErr = err
+		if !b.filter.dropLine(line, true) {
+			b.pending = line
+		}
+	}
+	n := copy(p, b.pending)
+	b.pending = b.pending[n:]
+	if len(b.pending) == 0 {
+		return n, b.readErr
+	}
+	return n, nil
+}
+
 func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	ctx context.Context,
 	c *gin.Context,
@@ -678,8 +736,6 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	stopCancelBody := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
-	defer stopCancelBody()
 	if account.Platform == PlatformGrok {
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.Header, resp.StatusCode)
 	}
@@ -759,8 +815,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	if hasResponsesClientToolMapping(clientToolMapping) {
-		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize, s.cfg)
+		filteredBody := &openAIWSHTTPBridgeFilteredBody{
+			Closer: resp.Body,
+			reader: newBoundedSSELineReader(resp.Body, s.cfg),
+		}
+		resp.Body = newResponsesClientToolStreamBody(filteredBody, clientToolMapping, maxLineSize, s.cfg)
 	}
+	stopCancelBody := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
+	defer stopCancelBody()
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
@@ -799,7 +861,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		markOpenAIWSClientVisibleFailure(c, "response.failed", clientMessage)
 		return nil
 	}
+	var privateEventFilter openAIWSHTTPBridgeSSEFilter
 	for scanner.Scan() {
+		// Ignore account quota snapshots before they affect turn observation,
+		// first-output staging, or the downstream writer.
+		if privateEventFilter.dropLine(scanner.Bytes(), false) {
+			continue
+		}
 		line := scanner.Text()
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType

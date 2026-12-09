@@ -480,6 +480,17 @@ func inferStdLogLevel(msg string) Level {
 // LegacyPrintf 用于平滑迁移历史的 printf 风格日志到结构化 logger。
 func LegacyPrintf(component, format string, args ...any) {
 	msg := normalizeStdLogMessage(fmt.Sprintf(format, args...))
+	legacyPrint(component, msg, inferStdLogLevel(msg))
+}
+
+// LegacyPrintfAt is LegacyPrintf with an explicit level. Use it when the
+// message embeds values such as upstream error codes or messages, which must
+// not raise the level the way inferStdLogLevel's keyword match would.
+func LegacyPrintfAt(level Level, component, format string, args ...any) {
+	legacyPrint(component, normalizeStdLogMessage(fmt.Sprintf(format, args...)), level)
+}
+
+func legacyPrint(component, msg string, level Level) {
 	if msg == "" {
 		return
 	}
@@ -495,9 +506,10 @@ func LegacyPrintf(component, format string, args ...any) {
 	if component != "" {
 		l = l.With(zap.String("component", component))
 	}
-	l = l.WithOptions(zap.AddCallerSkip(1))
+	// Skip legacyPrint and its exported wrapper to report their caller.
+	l = l.WithOptions(zap.AddCallerSkip(2))
 
-	switch inferStdLogLevel(msg) {
+	switch level {
 	case LevelDebug:
 		l.Debug(msg, zap.Bool("legacy_printf", true))
 	case LevelWarn:

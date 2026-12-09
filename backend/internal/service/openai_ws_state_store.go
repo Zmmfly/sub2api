@@ -456,7 +456,7 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 
 	// HasAny/Get 在每个 OpenAI 请求热路径上抢同一把锁，日志 IO 必须在锁外。
 	if overflowed > 0 {
-		logOpenAIWSModeInfo(
+		logOpenAIWSModeWarn(
 			"invalid_encrypted_lineage_capacity_overflow dropped_digests=%d capacity=%d",
 			overflowed,
 			openAIWSInvalidEncryptedDigestsPerSession,

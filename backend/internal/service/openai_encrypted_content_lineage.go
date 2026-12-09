@@ -331,7 +331,7 @@ func (s *OpenAIGatewayService) stripSessionInvalidEncryptedContentLogged(
 ) ([]byte, int) {
 	strippedPayload, strippedCount, stripErr := stripOpenAIInvalidEncryptedContentRaw(payload, invalid)
 	if stripErr != nil {
-		logOpenAIWSModeInfo(
+		logOpenAIWSModeWarn(
 			"%s_skip account_id=%d turn=%d reason=strip_error cause=%s",
 			logKey,
 			accountID,

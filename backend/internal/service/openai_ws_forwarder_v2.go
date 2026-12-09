@@ -232,7 +232,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 		s.handleOpenAIWSDialTransientFailure(ctx, account, mappedModel, err)
 		dialStatus, dialClass, dialCloseStatus, dialCloseReason, dialRespServer, dialRespVia, dialRespCFRay, dialRespReqID := summarizeOpenAIWSDialError(err)
-		logOpenAIWSModeInfo(
+		logOpenAIWSModeWarn(
 			"acquire_fail account_id=%d account_type=%s transport=%s reason=%s dial_status=%d dial_class=%s dial_close_status=%s dial_close_reason=%s dial_resp_server=%s dial_resp_via=%s dial_resp_cf_ray=%s dial_resp_x_request_id=%s cause=%s preferred_conn_id=%s force_new_conn=%v ws_host=%s ws_path=%s proxy_enabled=%v",
 			account.ID,
 			account.Type,
@@ -349,7 +349,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
-		logOpenAIWSModeInfo(
+		logOpenAIWSModeWarn(
 			"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
 			account.ID,
 			connID,
@@ -569,7 +569,7 @@ readLoop:
 				eventType = "unknown"
 			}
 			lease.MarkBroken()
-			logOpenAIWSModeInfo(
+			logOpenAIWSModeWarn(
 				"invalid_event_json account_id=%d conn_id=%s event_type=%s bytes=%d wrote_downstream=%v",
 				account.ID,
 				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
@@ -585,7 +585,7 @@ readLoop:
 		if readErr != nil {
 			lease.MarkBroken()
 			closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
-			logOpenAIWSModeInfo(
+			logOpenAIWSModeWarn(
 				"read_fail account_id=%d conn_id=%s wrote_downstream=%v close_status=%s close_reason=%s cause=%s events=%d token_events=%d terminal_events=%d buffered_pending=%d buffered_flushed=%d first_event=%s last_event=%s",
 				account.ID,
 				connID,
@@ -688,7 +688,7 @@ readLoop:
 			}
 			fallbackReason, canFallback := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 			errCode, errType, errMessage := summarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
-			logOpenAIWSModeInfo(
+			logOpenAIWSModeWarn(
 				"error_event account_id=%d conn_id=%s idx=%d fallback_reason=%s can_fallback=%v err_code=%s err_type=%s err_message=%s",
 				account.ID,
 				connID,
@@ -798,7 +798,7 @@ readLoop:
 			return resultWithUsage(), nil
 		}
 		if len(finalResponse) == 0 {
-			logOpenAIWSModeInfo(
+			logOpenAIWSModeWarn(
 				"missing_final_response account_id=%d conn_id=%s events=%d token_events=%d terminal_events=%d wrote_downstream=%v",
 				account.ID,
 				connID,

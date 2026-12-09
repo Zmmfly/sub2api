@@ -511,12 +511,15 @@ func applyOpenAIWSRetryPayloadStrategy(payload map[string]any, attempt int) (str
 	return "trim_optional_fields", removed
 }
 
+// WS mode lines embed upstream codes, messages and causes, so their level is
+// explicit: keyword inference turned informational lines carrying an
+// upstream "error" text into ERROR entries. Failures use logOpenAIWSModeWarn.
 func logOpenAIWSModeInfo(format string, args ...any) {
-	logger.LegacyPrintf("service.openai_gateway", "[OpenAI WS Mode][openai_ws_mode=true] "+format, args...)
+	logger.LegacyPrintfAt(logger.LevelInfo, "service.openai_gateway", "[OpenAI WS Mode][openai_ws_mode=true] "+format, args...)
 }
 
 func logOpenAIWSModeWarn(format string, args ...any) {
-	logger.LegacyPrintf("service.openai_gateway", "[warn] [OpenAI WS Mode][openai_ws_mode=true] "+format, args...)
+	logger.LegacyPrintfAt(logger.LevelWarn, "service.openai_gateway", "[warn] [OpenAI WS Mode][openai_ws_mode=true] "+format, args...)
 }
 
 func isOpenAIWSModeDebugEnabled() bool {
@@ -655,6 +658,15 @@ func summarizeOpenAIWSDialError(err error) (
 	dialClass = normalizeOpenAIWSLogValue(classifyOpenAIWSDialError(err))
 	closeStatus, closeReason = summarizeOpenAIWSReadCloseError(unwrapOpenAIWSDialBaseError(err))
 	return
+}
+
+// isOpenAIWSIngressIdleClose reports exactly the gateway's own normal close of
+// a client connection that stayed idle between turns, as returned by the
+// client reader. A joined or wrapped error carries another failure and does
+// not match.
+func isOpenAIWSIngressIdleClose(err error) bool {
+	closeErr, ok := err.(*OpenAIWSClientCloseError)
+	return ok && closeErr.StatusCode() == coderws.StatusNormalClosure && errors.Is(closeErr, context.DeadlineExceeded)
 }
 
 func isOpenAIWSClientDisconnectError(err error) bool {

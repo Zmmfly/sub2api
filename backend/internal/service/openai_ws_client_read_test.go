@@ -22,6 +22,7 @@ func TestReadOpenAIWSClientMessage_ControlCloseFrames(t *testing.T) {
 		cancelCause   error
 		wantStatus    coderws.StatusCode
 		wantReason    string
+		wantIdleClose bool
 	}{
 		{
 			name:          "inter-turn idle sends normal close",
@@ -30,6 +31,7 @@ func TestReadOpenAIWSClientMessage_ControlCloseFrames(t *testing.T) {
 			timeoutReason: "websocket idle timeout",
 			wantStatus:    coderws.StatusNormalClosure,
 			wantReason:    "websocket idle timeout",
+			wantIdleClose: true,
 		},
 		{
 			name:          "first message timeout sends policy close",
@@ -96,6 +98,8 @@ func TestReadOpenAIWSClientMessage_ControlCloseFrames(t *testing.T) {
 				require.ErrorAs(t, serverErr, &closeErr)
 				require.Equal(t, tt.wantStatus, closeErr.StatusCode())
 				require.Equal(t, tt.wantReason, closeErr.Reason())
+				// Only the idle close is a normal session end for connection-exit logs.
+				require.Equal(t, tt.wantIdleClose, isOpenAIWSIngressIdleClose(serverErr))
 			case <-time.After(time.Second):
 				t.Fatal("server read goroutine did not exit after close handshake")
 			}

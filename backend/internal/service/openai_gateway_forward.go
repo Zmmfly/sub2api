@@ -1132,7 +1132,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				backoff := s.openAIWSRetryBackoff(attempt)
 				if retryBudget > 0 && time.Since(retryStartedAt)+backoff > retryBudget {
 					s.recordOpenAIWSRetryExhausted()
-					logOpenAIWSModeInfo(
+					logOpenAIWSModeWarn(
 						"reconnect_budget_exhausted account_id=%d attempts=%d max_retries=%d reason=%s elapsed_ms=%d budget_ms=%d",
 						account.ID,
 						attempt,
@@ -1168,7 +1168,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			if retryable {
 				s.recordOpenAIWSRetryExhausted()
-				logOpenAIWSModeInfo(
+				logOpenAIWSModeWarn(
 					"reconnect_exhausted account_id=%d attempts=%d max_retries=%d reason=%s",
 					account.ID,
 					attempt,

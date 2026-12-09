@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"encoding/json"
 	"io"
 	"log"
 	"os"
@@ -162,5 +163,79 @@ func TestLegacyPrintfRoutesLevels(t *testing.T) {
 	}
 	if !strings.Contains(stderrText, "\"component\":\"service.test\"") {
 		t.Fatalf("stderr missing component field: %s", stderrText)
+	}
+}
+
+// LegacyPrintfAt must keep its explicit level even when embedded values
+// (upstream error codes or messages) contain words that LegacyPrintf would
+// promote to ERROR. Both entry points must report their own caller.
+func TestLegacyPrintfAtUsesExplicitLevel(t *testing.T) {
+	origStdout := os.Stdout
+	origStderr := os.Stderr
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+	os.Stdout = stdoutW
+	os.Stderr = stderrW
+	t.Cleanup(func() {
+		os.Stdout = origStdout
+		os.Stderr = origStderr
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+	})
+
+	if err := Init(InitOptions{
+		Level:       "debug",
+		Format:      "json",
+		ServiceName: "sub2api",
+		Environment: "test",
+		Caller:      true,
+		Output: OutputOptions{
+			ToStdout: true,
+			ToFile:   false,
+		},
+		Sampling: SamplingOptions{Enabled: false},
+	}); err != nil {
+		t.Fatalf("Init() error: %v", err)
+	}
+
+	LegacyPrintfAt(LevelInfo, "service.test", "ingress_ws_error_event code=%s message=%s", "invalid_request_error", "request failed")
+	LegacyPrintfAt(LevelWarn, "service.test", "acquire_fail reason=%s", "conn_queue_full")
+	LegacyPrintf("service.test", "inferred_event request failed")
+
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	stdoutBytes, _ := io.ReadAll(stdoutR)
+	stderrBytes, _ := io.ReadAll(stderrR)
+	entries := map[string]map[string]any{}
+	for _, line := range strings.Split(string(stdoutBytes)+string(stderrBytes), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue
+		}
+		msg, _ := entry["msg"].(string)
+		entries[strings.Fields(msg + " ")[0]] = entry
+	}
+	for event, want := range map[string]string{"ingress_ws_error_event": "INFO", "acquire_fail": "WARN", "inferred_event": "ERROR"} {
+		entry, ok := entries[event]
+		if !ok {
+			t.Fatalf("missing %s entry in stdout=%s stderr=%s", event, stdoutBytes, stderrBytes)
+		}
+		if entry["level"] != want {
+			t.Fatalf("%s level=%v want=%s", event, entry["level"], want)
+		}
+		if caller, _ := entry["caller"].(string); !strings.Contains(caller, "stdlog_bridge_test.go") {
+			t.Fatalf("%s caller=%q want this test file", event, caller)
+		}
+	}
+	if strings.Contains(string(stderrBytes), "ingress_ws_error_event") {
+		t.Fatalf("explicit info entry was routed to stderr: %s", stderrBytes)
 	}
 }

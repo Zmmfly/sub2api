@@ -80,7 +80,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 
 	if err := lease.WriteJSONWithContextTimeout(ctx, prewarmPayload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
-		logOpenAIWSModeInfo(
+		logOpenAIWSModeWarn(
 			"prewarm_write_fail account_id=%d conn_id=%s cause=%s",
 			account.ID,
 			connID,
@@ -98,7 +98,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		if readErr != nil {
 			lease.MarkBroken()
 			closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
-			logOpenAIWSModeInfo(
+			logOpenAIWSModeWarn(
 				"prewarm_read_fail account_id=%d conn_id=%s close_status=%s close_reason=%s cause=%s events=%d",
 				account.ID,
 				connID,
@@ -139,7 +139,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			}
 			fallbackReason, canFallback := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 			errCode, errType, errMessage := summarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
-			logOpenAIWSModeInfo(
+			logOpenAIWSModeWarn(
 				"prewarm_error_event account_id=%d conn_id=%s idx=%d fallback_reason=%s can_fallback=%v err_code=%s err_type=%s err_message=%s",
 				account.ID,
 				connID,

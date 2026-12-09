@@ -2111,7 +2111,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						hasFunctionCallOutput,
 					)
 					if recovered {
-						currentPreviousResponseID = ""
 						continue
 					}
 					if hasFunctionCallOutput && currentPreviousResponseID != "" {

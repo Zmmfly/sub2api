@@ -227,14 +227,14 @@ func TestOpenAIResponsesWebSocket_ModelSwitchReroutesAcrossAccountsWithoutClosin
 				},
 				Gateway: config.GatewayConfig{
 					OpenAIWS: config.GatewayOpenAIWSConfig{
-						Enabled:                true,
-						APIKeyEnabled:          true,
-						ResponsesWebsocketsV2:  true,
-						ModeRouterV2Enabled:    true,
-						IngressModeDefault:     mode,
-						DialTimeoutSeconds:     3,
-						ReadTimeoutSeconds:  3,
-						WriteTimeoutSeconds: 3,
+						Enabled:               true,
+						APIKeyEnabled:         true,
+						ResponsesWebsocketsV2: true,
+						ModeRouterV2Enabled:   true,
+						IngressModeDefault:    mode,
+						DialTimeoutSeconds:    3,
+						ReadTimeoutSeconds:    3,
+						WriteTimeoutSeconds:   3,
 					},
 				},
 			}

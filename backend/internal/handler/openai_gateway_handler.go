@@ -58,6 +58,7 @@ type OpenAIGatewayHandler struct {
 type openAIWSTurnChannelMappingSnapshot struct {
 	turn    int
 	mapping service.ChannelMappingResult
+	route   context.Context
 }
 
 func advanceOpenAIWSCyberBlockState(blocked, pending, marked bool, turnErr error) (bool, bool) {
@@ -3736,7 +3737,29 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Passthrough rejects overlapping response.create frames, so one immutable
 		// turn-tagged slot preserves the exact mapping used for the in-flight request.
 		var turnChannelMapping atomic.Pointer[openAIWSTurnChannelMappingSnapshot]
-		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: channelMappingWS})
+		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: channelMappingWS, route: wsAttemptCtx})
+		var attemptTurn atomic.Int64
+		var lastRoute service.CompositeRouteDecision
+		resolveTurnRoute := func(base context.Context, model string) (context.Context, error) {
+			if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite || model == reqModel {
+				return base, nil
+			}
+			if model != lastRoute.PublicModel {
+				decision, err := h.compositeResolver.Resolve(base, apiKey.Group.ID, strings.Clone(model), service.CompositeRouteEndpointResponses)
+				if err != nil {
+					return base, service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "Failed to resolve composite model route", err)
+				}
+				if decision.OAuthAmbiguous() {
+					return base, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, decision.AmbiguousMessage(), errOpenAIWSUnsupportedModelSwitch)
+				}
+				lastRoute = decision
+			}
+			routed, eligible := h.gatewayService.CompositeWSTurnContext(base, lastRoute, account)
+			if !eligible {
+				return base, newOpenAIWSUnsupportedModelSwitchError(model)
+			}
+			return routed, nil
+		}
 		// turn 级定价：首轮回退到 TurnStarted 的所属 turn 时刻；后续 turn 由
 		// BeforeTurn 重新冻结 pricingAt 并按最新门复核当前账号。
 		var turnPricing openAIWSTurnPricing
@@ -3756,7 +3779,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			TurnStarted:                 recordTurnStart,
+			ResolveTurnRoute:            resolveTurnRoute,
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
+				attemptTurn.Store(int64(turn))
 				c.Set(securityAuditWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
 				setCyberTurnBody(turn, payload)
@@ -3809,24 +3834,28 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					model = reqModel
 				}
 				setOpsRequestContext(c, model, true)
+				routeCtx, err := resolveTurnRoute(wsAttemptCtx, model)
+				if err != nil {
+					return "", err
+				}
 				routeModel := model
 				if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
-					// The account, target platform and route context are connection-scoped.
-					// A different public model needs a new connection and fresh resolution.
-					if model != reqModel {
-						return "", newOpenAIWSUnsupportedModelSwitchError(model)
-					}
 					routeModel = wsRouteModel
+					if upstream, ok := service.ResolvedUpstreamModelFromContext(routeCtx); ok {
+						routeModel = upstream
+					} else if public, ok := service.RequestedPublicModelFromContext(routeCtx); ok {
+						routeModel = public
+					}
 				}
-				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(wsAttemptCtx, apiKey.GroupID, routeModel)
+				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(routeCtx, apiKey.GroupID, routeModel)
 				mappedModelUnchanged := false
 				if previous := turnChannelMapping.Load(); previous != nil && previous.turn < turn {
 					mappedModelUnchanged = strings.TrimSpace(previous.mapping.MappedModel) == strings.TrimSpace(mapping.MappedModel)
 				}
-				if turn > 1 && !mappedModelUnchanged && !account.IsModelSupported(model) && !account.IsModelSupported(mapping.MappedModel) {
+				if turn > 1 && !mappedModelUnchanged && !account.IsModelSupported(routeModel) && !account.IsModelSupported(mapping.MappedModel) {
 					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
 				}
-				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping})
+				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping, route: routeCtx})
 				return mapping.MappedModel, nil
 			},
 			BeforeTurn: func(turn int) error {
@@ -3837,7 +3866,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 长连接跨峰谷/倍率刷新防护：每个 turn 按当前时刻重装门并复核
 				// 当前账号，越线即要求客户端重连重选（连接绑定单一上游账号，
 				// 无法中途换号）。本 turn 的准入与计费共用同一 pricingAt。
-				turnBillingCtx := turnBillingAPIKeys.begin(wsAttemptCtx, h.apiKeyService, turn, apiKey)
+				turnRouteCtx := wsAttemptCtx
+				if mapped := turnChannelMapping.Load(); mapped != nil && mapped.turn == turn && mapped.route != nil {
+					turnRouteCtx = mapped.route
+				}
+				turnBillingCtx := turnBillingAPIKeys.begin(turnRouteCtx, h.apiKeyService, turn, apiKey)
 				turnCtx, turnAt := h.gatewayService.WithOpenAITurnPricingContext(turnBillingCtx, apiKey.GroupID)
 				if _, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(turnCtx, account); vetoed {
 					reqLog.Info("openai.websocket_turn_profit_vetoed",
@@ -4012,12 +4045,53 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				retryPayload, retryCurrentTurn := service.OpenAIWSCurrentTurnRetryPayload(err)
+				currentPublicModel := reqModel
+				if mapped := turnChannelMapping.Load(); mapped != nil && mapped.route != nil {
+					if public, ok := service.RequestedPublicModelFromContext(mapped.route); ok {
+						currentPublicModel = public
+					}
+				}
+				if (compositePoolAttemptPolicyApplies(c, apiKey) || currentPublicModel != reqModel) && attemptTurn.Load() > 1 && !retryCurrentTurn {
+					// A legacy upstream failure may not carry the current turn's
+					// portable history. Never replay this socket's first request on
+					// another provider as if it were the failed later turn.
+					closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+					return
+				}
 				nextAttemptMessage, retrySafe := openAIWSNextAttemptMessage(wsAttemptMessage, retryPayload, retryCurrentTurn)
 				if !retrySafe {
 					closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
 					return
 				}
 				wsAttemptMessage = nextAttemptMessage
+				if currentModel := strings.TrimSpace(gjson.GetBytes(retryPayload, "model").String()); retryCurrentTurn && currentModel != "" {
+					if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && currentModel != reqModel {
+						routed, routeErr := resolveTurnRoute(ctx, currentModel)
+						if routeErr != nil {
+							closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+							return
+						}
+						ctx = routed
+						c.Request = c.Request.WithContext(ctx)
+						if upstream, ok := service.ResolvedUpstreamModelFromContext(ctx); ok {
+							wsRouteModel = upstream
+						} else {
+							wsRouteModel = currentModel
+						}
+					} else if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
+						wsRouteModel = currentModel
+					}
+					reqModel = currentModel
+					channelMappingWS, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, wsRouteModel)
+					if compositePoolAttemptPolicyApplies(c, apiKey) {
+						channelMappingWS = service.ChannelMappingResult{MappedModel: wsRouteModel}
+					}
+					wsForwardModel = openAIChannelForwardModel(channelMappingWS, wsRouteModel)
+					requiredCapability = service.OpenAIEndpointCapabilityChatCompletions
+					if service.IsExplicitImageGenerationIntent("/v1/responses", currentModel, retryPayload) && requestPlatform == service.PlatformOpenAI {
+						requiredCapability = service.OpenAIEndpointCapabilityResponses
+					}
+				}
 				if retryCurrentTurn {
 					previousResponseID = ""
 					retryModPayload := retryPayload

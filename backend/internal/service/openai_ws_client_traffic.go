@@ -72,6 +72,7 @@ type openAIWSClientTrafficMark struct {
 type openAIWSClientTurn struct {
 	collector *traffic.Collector
 	start     openAIWSClientTrafficMark
+	readEnd   *openAIWSClientTrafficMark
 	requestID string
 	// finishers publish upstream attempts that are still open when the turn
 	// ends, before the collector is frozen.
@@ -233,6 +234,19 @@ func (t *OpenAIWSClientTraffic) afterRead(payloadBytes int, err error) {
 	// partially consumed message that was never decoded.
 	if coderws.CloseStatus(err) == -1 {
 		t.readFailures.Add(1)
+	}
+}
+
+// An interrupt reader may already be reading the next create. Attribute only
+// confirmed control frames to the current turn; its downstream writes continue.
+func (t *OpenAIWSClientTraffic) markTurnReadEnd() {
+	if t != nil {
+		mark := t.mark()
+		t.mu.Lock()
+		if t.turn != nil {
+			t.turn.readEnd = &mark
+		}
+		t.mu.Unlock()
 	}
 }
 
@@ -399,6 +413,9 @@ func (t *OpenAIWSClientTraffic) EndTurn() {
 	}
 	end := t.mark()
 	t.mu.Lock()
+	if read := turn.readEnd; read != nil {
+		end.MessageRead, end.WireRead, end.readFailures = read.MessageRead, read.WireRead, read.readFailures
+	}
 	// Everything read so far belongs to this turn; a later request starts here.
 	t.readMark = laterOpenAIWSClientTrafficMark(t.readMark, end)
 	requestID := turn.requestID

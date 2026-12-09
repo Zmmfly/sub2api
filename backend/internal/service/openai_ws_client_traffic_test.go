@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/traffic"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -154,6 +155,56 @@ func requireWSClientTurnDownstream(t *testing.T, usage *traffic.Usage, want wsCl
 	require.NotNil(t, usage.Downstream)
 	requireWSTrafficBytes(t, usage.Downstream.Request, int64Ref(want.requestOriginal), int64Ref(want.requestActual), compressed)
 	requireWSTrafficBytes(t, usage.Downstream.Response, int64Ref(want.responseOriginal), int64Ref(want.responseActual), compressed)
+}
+
+func TestOpenAIWSInterruptDuringGeneration(t *testing.T) {
+	for _, ackFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ackFirst=%t", ackFirst), func(t *testing.T) {
+			const created = `{"type":"response.created","response":{"id":"resp_first"}}`
+			const control = `{"type":"response.interrupt","response_id":"resp_first","mode":"discard_partial_items"}`
+			const ack = `{"type":"response.interrupt.accepted","response_id":"resp_first"}`
+			const terminal = `{"type":"response.incomplete","response":{"id":"resp_first","status":"incomplete","incomplete_details":{"reason":"interrupted"}}}`
+			upstream := newWSTrafficUpstream(t, coderws.CompressionDisabled, func(frame []byte, index int) ([][]byte, bool) {
+				switch index {
+				case 0:
+					return [][]byte{[]byte(created)}, false
+				case 1:
+					assert.JSONEq(t, control, string(frame))
+					if ackFirst {
+						return [][]byte{[]byte(ack), []byte(terminal)}, false
+					}
+					return [][]byte{[]byte(terminal), []byte(ack)}, false
+				default:
+					assert.Equal(t, "response.create", gjson.GetBytes(frame, "type").String())
+					return wsTrafficCompletedTurn(t, "resp_next", "next answer"), false
+				}
+			})
+			svc, account := newWSTrafficGatewayService(t, upstream)
+			ingress := startWSClientTrafficIngress(t, svc, account)
+			client := dialWSClientTraffic(t, ingress, coderws.CompressionDisabled)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			send := func(frame string) { require.NoError(t, client.conn.Write(ctx, coderws.MessageText, []byte(frame))) }
+			read := func() string {
+				t.Helper()
+				_, frame, err := client.conn.Read(ctx)
+				require.NoError(t, err)
+				return string(frame)
+			}
+			send(`{"type":"response.create","model":"gpt-5.1"}`)
+			require.JSONEq(t, created, read())
+			send(`{"type":"response.interrupt","response_id":"resp_elsewhere"}`)
+			require.JSONEq(t, `{"type":"response.interrupt.failed","response_id":"resp_elsewhere"}`, read())
+			send(control)
+			require.ElementsMatch(t, []string{ack, terminal}, []string{read(), read()})
+			send(control) // completion raced the client: acknowledge without touching the upstream again
+			require.JSONEq(t, ack, read())
+			require.Equal(t, "response.completed", client.turn(t, `{"type":"response.create","model":"gpt-5.1"}`).terminal)
+			require.NoError(t, client.conn.Close(coderws.StatusNormalClosure, ""))
+			require.NoError(t, ingress.waitDone(t))
+			require.Equal(t, 2, ingress.turnCount())
+		})
+	}
 }
 
 func TestOpenAIWSClientTrafficPooledModesTurnsAreSeparate(t *testing.T) {

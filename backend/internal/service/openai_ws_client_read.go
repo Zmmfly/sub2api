@@ -61,13 +61,12 @@ func readOpenAIWSClientMessageMetered(
 		idleClock = meter.trackUploadIdle(uploadrate.ProgressFromContext(controlCtx))
 	}
 
-	readDone := make(chan openAIWSClientReadResult, 1)
-	meter.beforeRead()
-	go func() {
-		messageType, payload, err := conn.Read(context.Background())
-		meter.afterRead(len(payload), err)
-		readDone <- openAIWSClientReadResult{messageType: messageType, payload: payload, err: err}
-	}()
+	reader := openAIWSClientReaderFrom(controlCtx)
+	if reader == nil {
+		reader = &openAIWSClientReader{conn: conn, traffic: meter}
+	}
+	readDone := reader.peek()
+	defer func() { reader.pending = nil }()
 
 	var startedAt time.Time
 	var timer *time.Timer

@@ -100,16 +100,20 @@ func TestOpenAIResponsesWebSocket_CompositeAdmissionUsesPublicModel(t *testing.T
 	})
 }
 
-func TestOpenAIResponsesWebSocket_CompositeModelSwitchRequiresReconnect(t *testing.T) {
+func TestOpenAIResponsesWebSocket_CompositeModelSwitch(t *testing.T) {
 	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeDedicated} {
-		for _, model := range []string{"gpt-5.4", "grok-4.3", "unknown-alias"} {
+		for _, model := range []string{"gpt-5.4", "gpt-6.2-astra", "grok-4.3", "unknown-alias"} {
 			t.Run(mode+"/"+model, func(t *testing.T) {
-				runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
 					firstPayload:  `{"type":"response.create","model":"public-alias"}`,
 					secondPayload: `{"type":"response.create","model":"` + model + `"}`, group: compositeWSGroup(), ingressMode: mode,
 					compositeResolver:       compositeWSResolver(service.PlatformOpenAI, "responses", "gpt-5.4"),
-					secondTurnCloseExpected: true, closeReason: "model switch requires reconnect",
+					secondTurnCloseExpected: model == "grok-4.3" || model == "unknown-alias", closeReason: "model switch requires reconnect",
 				})
+				if model == "gpt-5.4" || model == "gpt-6.2-astra" {
+					require.Equal(t, model, gjson.GetBytes(got.upstreamPayloads[1], "model").String())
+					require.Equal(t, model, got.logs[1].RequestedModel)
+				}
 			})
 		}
 	}

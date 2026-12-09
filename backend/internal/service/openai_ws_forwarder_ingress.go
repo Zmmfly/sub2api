@@ -87,6 +87,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// Client WebSocket ingress meters its connection per turn; direct callers
 	// without a meter keep the unmeasured behavior.
 	clientTraffic := OpenAIWSClientTrafficFromContext(ctx)
+	ctx = withOpenAIWSClientReader(ctx, c, clientConn)
+	clientReader := openAIWSClientReaderFrom(ctx)
 	// A handler may reuse the same gin context across account failover attempts.
 	// Never let an OAuth attempt's response aliases leak into the next account.
 	setCodexToolNameReverse(c, nil)
@@ -531,29 +533,37 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// Every message returned here starts the next turn, even one rejected later.
 	readClientMessage := func() ([]byte, error) {
 		idleTimeout := s.openAIWSIngressInterTurnIdleTimeout()
-		msgType, payload, readErr := clientTraffic.ReadClientMessage(
-			ctx,
-			clientConn,
-			idleTimeout,
-			coderws.StatusNormalClosure,
-			"websocket idle timeout",
-		)
-		if readErr != nil {
-			var closeErr *OpenAIWSClientCloseError
-			if errors.As(readErr, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
-				logOpenAIWSModeInfo("ingress_ws_inter_turn_idle_timeout account_id=%d timeout_seconds=%d", account.ID, int(idleTimeout.Seconds()))
-			}
-			return nil, readErr
-		}
-		clientTraffic.BeginTurn()
-		if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
-			return nil, NewOpenAIWSClientCloseError(
-				coderws.StatusPolicyViolation,
-				fmt.Sprintf("unsupported websocket client message type: %s", msgType.String()),
-				nil,
+		for {
+			msgType, payload, readErr := clientTraffic.ReadClientMessage(
+				ctx,
+				clientConn,
+				idleTimeout,
+				coderws.StatusNormalClosure,
+				"websocket idle timeout",
 			)
+			if readErr != nil {
+				var closeErr *OpenAIWSClientCloseError
+				if errors.As(readErr, &closeErr) && closeErr.StatusCode() == coderws.StatusNormalClosure {
+					logOpenAIWSModeInfo("ingress_ws_inter_turn_idle_timeout account_id=%d timeout_seconds=%d", account.ID, int(idleTimeout.Seconds()))
+				}
+				return nil, readErr
+			}
+			if id, interrupt := openAIWSInterruptID(payload); interrupt {
+				if err := clientReader.replyIdleInterrupt(ctx, id, s.openAIWSWriteTimeout()); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			clientTraffic.BeginTurn()
+			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
+				return nil, NewOpenAIWSClientCloseError(
+					coderws.StatusPolicyViolation,
+					fmt.Sprintf("unsupported websocket client message type: %s", msgType.String()),
+					nil,
+				)
+			}
+			return payload, nil
 		}
-		return payload, nil
 	}
 
 	firstPayload, err := parseClientPayload(1, firstClientMessage)
@@ -871,6 +881,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if result == nil {
 				return errors.New("websocket http bridge turn result is nil")
 			}
+			clientReader.completed = result.RequestID
 			historyLost = !cacheTurn || collector.overflow
 			if historyLost {
 				bridgeReplayInput, bridgeAccountFailoverInput = nil, nil
@@ -1132,6 +1143,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 	var rejectedFieldRetryState *openAIResponsesRejectedFieldRetryState
 	sendAndRelay := func(turn int, lease *openAIWSConnLease, payload []byte, payloadBytes int, originalModel string, imageBillingModel string, imageSizeTier string, imageInputSize string, requestedReasoningEffort *string, allowPrevResponseRecovery bool) (*OpenAIForwardResult, error) {
+		var interrupt openAIWSInterruptTurn
+		defer interrupt.join()
 		responseModelObserver := &upstreamResponseModelObserver{}
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
@@ -1220,6 +1233,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if ack, ok := interrupt.acknowledgement(eventType, upstreamMessage); ok {
+				if ack != nil {
+					if err := writeClientMessage(ack); err != nil {
+						clientDisconnected = true
+					}
+				}
+				continue
+			}
 			if eventType != "" {
 				eventCount++
 				if firstEventType == "" {
@@ -1357,6 +1378,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
 			if isTerminalEvent {
+				interrupt.join()
 				terminalEventCount++
 			}
 			if firstTokenMs == nil && isTokenEvent {
@@ -1416,12 +1438,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 				} else {
 					wroteDownstream = true
+					if eventType == "response.created" {
+						interrupt.start(ctx, lease, eventResponseID, eventResponseID, s.openAIWSWriteTimeout())
+					}
 					markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
 				}
 			}
 			if isTerminalEvent || terminateOnRelayedError {
 				terminalEvent := "error"
 				if isTerminalEvent {
+					interrupt.finish(ctx, lease, s.openAIWSReadTimeout(), writeClientMessage)
+					clientReader.completed = responseID
 					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				}
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。

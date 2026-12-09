@@ -250,6 +250,14 @@ func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context
 		return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
 	}
 
+	releaseFunc, err = h.waitUserSlotInQueue(ctx, userID, maxConcurrency, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
+}
+
+func (h *ConcurrencyHelper) waitUserSlotInQueue(ctx context.Context, userID int64, maxConcurrency int, timeout time.Duration) (func(), error) {
 	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
 	if queueLimit < 1 {
 		queueLimit = 1
@@ -263,11 +271,7 @@ func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context
 	}
 	defer h.DecrementWaitCount(ctx, userID)
 
-	releaseFunc, err = h.waitForUserSlot(ctx, userID, maxConcurrency, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
+	return h.waitForUserSlot(ctx, userID, maxConcurrency, timeout)
 }
 
 // waitForUserSlot polls for a user slot with the same backoff as
@@ -341,6 +345,10 @@ func (h *ConcurrencyHelper) AcquireAccountSlotForWebSocketWithWait(ctx context.C
 		return releaseFunc, nil
 	}
 
+	return h.waitAccountSlotInQueue(ctx, accountID, maxConcurrency, timeout)
+}
+
+func (h *ConcurrencyHelper) waitAccountSlotInQueue(ctx context.Context, accountID int64, maxConcurrency int, timeout time.Duration) (func(), error) {
 	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
 	if queueLimit < 1 {
 		queueLimit = 1
@@ -355,6 +363,128 @@ func (h *ConcurrencyHelper) AcquireAccountSlotForWebSocketWithWait(ctx context.C
 	defer h.DecrementAccountWaitCount(ctx, accountID)
 
 	return h.waitForAccountSlot(ctx, accountID, maxConcurrency, timeout)
+}
+
+// AcquireWebSocketTurnSlotsWithWait acquires both a user concurrency slot and
+// an account concurrency slot for a later WebSocket turn without ever holding
+// one slot while blocking to wait for the other.
+//
+// Fast path: tries user then account non-blocking. If account is busy, it
+// releases the user slot immediately before waiting.
+// Slow path: alternates waiting (in the bounded queue with backoff) for
+// whichever slot was busy while holding zero slots of the other kind, then
+// immediately tries the other slot non-blocking. If the other slot is now busy,
+// it releases the just-acquired slot before flipping to wait for the other.
+//
+// API-key active slot tracking is attached only once both slots are acquired,
+// avoiding counter churn during slow-path retries.
+func (h *ConcurrencyHelper) AcquireWebSocketTurnSlotsWithWait(
+	ctx context.Context,
+	userID int64,
+	userMaxConcurrency int,
+	apiKeyID int64,
+	accountID int64,
+	accountMaxConcurrency int,
+	userWaitTimeout time.Duration,
+	accountWaitTimeout time.Duration,
+) (func(), func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	releaseSafely := func(fn func()) {
+		if fn != nil {
+			fn()
+		}
+	}
+
+	start := time.Now()
+	userDeadline := start.Add(userWaitTimeout)
+	accountDeadline := start.Add(accountWaitTimeout)
+
+	var needAccount bool
+
+	// Fast path: try user then account non-blocking.
+	userRelease, userOK, err := h.TryAcquireUserSlot(ctx, userID, userMaxConcurrency)
+	if err != nil {
+		return nil, nil, err
+	}
+	if userOK {
+		accountRelease, accountOK, err := h.TryAcquireAccountSlot(ctx, accountID, accountMaxConcurrency)
+		if err != nil {
+			releaseSafely(userRelease)
+			return nil, nil, err
+		}
+		if accountOK {
+			if err := ctx.Err(); err != nil {
+				releaseSafely(userRelease)
+				releaseSafely(accountRelease)
+				return nil, nil, err
+			}
+			return h.withAPIKeySlot(ctx, apiKeyID, userRelease), accountRelease, nil
+		}
+		// Account is busy: release the user slot immediately before blocking.
+		releaseSafely(userRelease)
+		needAccount = true
+	}
+
+	// Slow path: hold zero slots while waiting in the bounded queue for the busy side.
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if needAccount {
+			remaining := time.Until(accountDeadline)
+			if remaining <= 0 {
+				return nil, nil, &ConcurrencyError{SlotType: "account", IsTimeout: true}
+			}
+			accountRelease, err := h.waitAccountSlotInQueue(ctx, accountID, accountMaxConcurrency, remaining)
+			if err != nil {
+				return nil, nil, err
+			}
+			userRelease, userOK, err := h.TryAcquireUserSlot(ctx, userID, userMaxConcurrency)
+			if err != nil {
+				releaseSafely(accountRelease)
+				return nil, nil, err
+			}
+			if userOK {
+				if err := ctx.Err(); err != nil {
+					releaseSafely(userRelease)
+					releaseSafely(accountRelease)
+					return nil, nil, err
+				}
+				return h.withAPIKeySlot(ctx, apiKeyID, userRelease), accountRelease, nil
+			}
+			// User is now busy: release the account slot immediately before waiting for user.
+			releaseSafely(accountRelease)
+			needAccount = false
+		} else {
+			remaining := time.Until(userDeadline)
+			if remaining <= 0 {
+				return nil, nil, &ConcurrencyError{SlotType: "user", IsTimeout: true}
+			}
+			userRelease, err := h.waitUserSlotInQueue(ctx, userID, userMaxConcurrency, remaining)
+			if err != nil {
+				return nil, nil, err
+			}
+			accountRelease, accountOK, err := h.TryAcquireAccountSlot(ctx, accountID, accountMaxConcurrency)
+			if err != nil {
+				releaseSafely(userRelease)
+				return nil, nil, err
+			}
+			if accountOK {
+				if err := ctx.Err(); err != nil {
+					releaseSafely(userRelease)
+					releaseSafely(accountRelease)
+					return nil, nil, err
+				}
+				return h.withAPIKeySlot(ctx, apiKeyID, userRelease), accountRelease, nil
+			}
+			// Account is now busy: release the user slot immediately before waiting for account.
+			releaseSafely(userRelease)
+			needAccount = true
+		}
+	}
 }
 
 func (h *ConcurrencyHelper) waitForAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, timeout time.Duration) (func(), error) {

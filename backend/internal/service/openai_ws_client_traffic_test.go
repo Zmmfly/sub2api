@@ -548,3 +548,45 @@ func TestOpenAIWSFrameMeterCountsDataMessages(t *testing.T) {
 	require.Equal(t, int64(2), meter.messages.Load())
 	require.Equal(t, int64(4), meter.payload.Load())
 }
+
+func TestOpenAIWSClientTrafficClientDataRead(t *testing.T) {
+	var nilTraffic *OpenAIWSClientTraffic
+	wireBytes, started, metered := nilTraffic.ClientDataRead()
+	require.Equal(t, int64(0), wireBytes)
+	require.False(t, started)
+	require.False(t, metered)
+
+	unmetered := NewOpenAIWSClientTraffic()
+	wireBytes, started, metered = unmetered.ClientDataRead()
+	require.Equal(t, int64(0), wireBytes)
+	require.False(t, started)
+	require.False(t, metered)
+
+	// Control frames (ping + close) do not mark client data as started.
+	controlOnly := NewOpenAIWSClientTraffic()
+	controlOnly.stats.wire = &openAIWSWireCounter{}
+	controlOnly.stats.wire.read.observe([]byte{0x89, 0x02, 'h', 'i'}) // ping
+	controlOnly.stats.wire.read.observe([]byte{0x88, 0x02, 0x03, 0xe8})
+	wireBytes, started, metered = controlOnly.ClientDataRead()
+	require.Equal(t, int64(0), wireBytes)
+	require.False(t, started)
+	require.True(t, metered)
+
+	// An incomplete data-frame header still marks client data as started.
+	partialHeader := NewOpenAIWSClientTraffic()
+	partialHeader.stats.wire = &openAIWSWireCounter{}
+	partialHeader.stats.wire.read.observe([]byte{0x81})
+	wireBytes, started, metered = partialHeader.ClientDataRead()
+	require.Equal(t, int64(0), wireBytes)
+	require.True(t, started)
+	require.True(t, metered)
+
+	// A partial data-frame payload reports its wire bytes and marks started.
+	partialPayload := NewOpenAIWSClientTraffic()
+	partialPayload.stats.wire = &openAIWSWireCounter{}
+	partialPayload.stats.wire.read.observe([]byte{0x01, 0x0a, 'a', 'b', 'c'})
+	wireBytes, started, metered = partialPayload.ClientDataRead()
+	require.Equal(t, int64(3), wireBytes)
+	require.True(t, started)
+	require.True(t, metered)
+}

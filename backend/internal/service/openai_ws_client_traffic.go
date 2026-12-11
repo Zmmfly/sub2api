@@ -185,6 +185,21 @@ func (t *OpenAIWSClientTraffic) Compressed() bool {
 	return t != nil && t.stats.TrafficCompressed()
 }
 
+// ClientDataRead reports the data-frame payload bytes read from the client and
+// whether any client data frame (header or payload) has been observed on the
+// metered connection. Control frames (ping/pong/close) are excluded. When the
+// connection was not metered, metered is false.
+func (t *OpenAIWSClientTraffic) ClientDataRead() (wireBytes int64, started bool, metered bool) {
+	if t == nil || t.stats.wire == nil {
+		return 0, false, false
+	}
+	wireBytes, started = t.stats.wire.read.dataRead()
+	if t.stats.messageRead.Load() > 0 {
+		started = true
+	}
+	return wireBytes, started, true
+}
+
 // ReadClientMessage is ReadOpenAIWSClientMessage with the read attributed to
 // this connection's meter.
 func (t *OpenAIWSClientTraffic) ReadClientMessage(

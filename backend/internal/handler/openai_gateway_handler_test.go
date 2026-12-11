@@ -1127,9 +1127,145 @@ func TestOpenAIResponsesWebSocket_FirstMessageTimeoutUsesConfig(t *testing.T) {
 	require.Less(t, elapsed, 4*time.Second)
 	require.Eventually(t, func() bool {
 		readTimeout, ok := logSink.FieldValueForMessage("openai.websocket_read_first_message_failed", "read_timeout")
+		wireReadBytes, hasBytes := logSink.FieldValueForMessage("openai.websocket_read_first_message_failed", "wire_read_bytes")
 		return ok && readTimeout == time.Second &&
-			logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "warn")
+			hasBytes && wireReadBytes == int64(0) &&
+			logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "info")
 	}, time.Second, 10*time.Millisecond)
+	require.False(t, logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "warn"))
+}
+
+func TestIsOpenAIWSIdleFirstMessageTimeout(t *testing.T) {
+	idleTimeoutErr := service.NewOpenAIWSClientCloseError(
+		coderws.StatusPolicyViolation,
+		"missing first response.create message",
+		context.DeadlineExceeded,
+	)
+	require.True(t, isOpenAIWSIdleFirstMessageTimeout(idleTimeoutErr, false, true))
+	require.False(t, isOpenAIWSIdleFirstMessageTimeout(idleTimeoutErr, true, true))
+	require.False(t, isOpenAIWSIdleFirstMessageTimeout(idleTimeoutErr, false, false))
+	require.False(t, isOpenAIWSIdleFirstMessageTimeout(nil, false, true))
+
+	canceledErr := service.NewOpenAIWSClientCloseError(
+		coderws.StatusGoingAway,
+		"websocket request canceled",
+		context.DeadlineExceeded,
+	)
+	require.False(t, isOpenAIWSIdleFirstMessageTimeout(canceledErr, false, true))
+
+	policyCanceledErr := service.NewOpenAIWSClientCloseError(
+		coderws.StatusPolicyViolation,
+		"missing first response.create message",
+		context.Canceled,
+	)
+	require.False(t, isOpenAIWSIdleFirstMessageTimeout(policyCanceledErr, false, true))
+	require.False(t, isOpenAIWSIdleFirstMessageTimeout(io.EOF, false, true))
+}
+
+func TestOpenAIResponsesWebSocket_FirstMessageFailureLogLevels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("idle_with_ping_logs_info", func(t *testing.T) {
+		logSink, restore := captureHandlerStructuredLog(t)
+		defer restore()
+
+		h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
+		h.cfg = &config.Config{}
+		h.cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = 1
+		wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+		cancelDial()
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+
+		// coder/websocket delivers pong frames through an active Read loop.
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelRead()
+		readErrCh := make(chan error, 1)
+		go func() {
+			_, _, readErr := clientConn.Read(readCtx)
+			readErrCh <- readErr
+		}()
+
+		pingCtx, cancelPing := context.WithTimeout(context.Background(), 2*time.Second)
+		require.NoError(t, clientConn.Ping(pingCtx))
+		cancelPing()
+
+		err = <-readErrCh
+		require.Error(t, err)
+		require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
+
+		require.Eventually(t, func() bool {
+			wireReadBytes, ok := logSink.FieldValueForMessage("openai.websocket_read_first_message_failed", "wire_read_bytes")
+			return ok && wireReadBytes == int64(0) &&
+				logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "info")
+		}, time.Second, 10*time.Millisecond)
+		require.False(t, logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "warn"))
+	})
+
+	t.Run("partial_upload_stall_logs_warn", func(t *testing.T) {
+		logSink, restore := captureHandlerStructuredLog(t)
+		defer restore()
+
+		h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
+		h.cfg = &config.Config{}
+		h.cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = 1
+		wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+		cancelDial()
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+
+		// Flush a non-FIN data frame and never finish the message so the server
+		// observes partial upload bytes before timing out.
+		writeCtx, cancelWrite := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelWrite()
+		writer, err := clientConn.Writer(writeCtx, coderws.MessageText)
+		require.NoError(t, err)
+		_, err = writer.Write([]byte(strings.Repeat("a", 64*1024)))
+		require.NoError(t, err)
+
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, err = clientConn.Read(readCtx)
+		cancelRead()
+		require.Error(t, err)
+		require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
+
+		require.Eventually(t, func() bool {
+			wireReadBytes, ok := logSink.FieldValueForMessage("openai.websocket_read_first_message_failed", "wire_read_bytes")
+			n, isInt64 := wireReadBytes.(int64)
+			return ok && isInt64 && n > 0 &&
+				logSink.ContainsFieldValue("error", "context deadline exceeded") &&
+				logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "warn")
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("client_disconnect_before_first_message_logs_warn", func(t *testing.T) {
+		logSink, restore := captureHandlerStructuredLog(t)
+		defer restore()
+
+		h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
+		h.cfg = &config.Config{}
+		h.cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = 2
+		wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+		cancelDial()
+		require.NoError(t, err)
+		require.NoError(t, clientConn.CloseNow())
+
+		require.Eventually(t, func() bool {
+			return logSink.ContainsMessageAtLevel("openai.websocket_read_first_message_failed", "warn")
+		}, 2*time.Second, 10*time.Millisecond)
+	})
 }
 
 func TestOpenAIResponsesWebSocket_AnnouncesClientReadLimit(t *testing.T) {

@@ -211,6 +211,14 @@ func (m *openAIWSFrameMeter) observe(b []byte) {
 	}
 }
 
+func (m *openAIWSFrameMeter) dataRead() (payloadBytes int64, started bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	payloadBytes = m.payload.Load()
+	started = payloadBytes > 0 || m.messages.Load() > 0 || (m.headerLen > 0 && m.header[0]&0x08 == 0)
+	return payloadBytes, started
+}
+
 // openAIWSUnthrottledUploadMaxTotal resolves the overall read ceiling for an
 // active unthrottled client upload so a slowloris client cannot hold a socket
 // open indefinitely. Tests may override this hook.

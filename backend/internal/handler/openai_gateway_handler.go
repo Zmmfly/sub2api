@@ -3185,13 +3185,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		closeStatus, closeReason := summarizeWSCloseErrorForLog(err)
-		reqLog.Warn("openai.websocket_read_first_message_failed",
+		wireReadBytes, dataStarted, metered := clientTraffic.ClientDataRead()
+		fields := []zap.Field{
 			zap.Error(err),
 			zap.String("client_ip", clientIP),
 			zap.String("close_status", closeStatus),
 			zap.String("close_reason", closeReason),
 			zap.Duration("read_timeout", firstMessageTimeout),
-		)
+		}
+		if metered {
+			fields = append(fields, zap.Int64("wire_read_bytes", wireReadBytes))
+		}
+		if isOpenAIWSIdleFirstMessageTimeout(err, dataStarted, metered) {
+			reqLog.Info("openai.websocket_read_first_message_failed", fields...)
+		} else {
+			reqLog.Warn("openai.websocket_read_first_message_failed", fields...)
+		}
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "missing first response.create message")
 		return
 	}
@@ -5651,4 +5660,16 @@ func summarizeWSCloseErrorForLog(err error) (string, string) {
 		}
 	}
 	return closeStatus, closeReason
+}
+
+// isOpenAIWSIdleFirstMessageTimeout reports a first-message read timeout on a
+// metered connection that never sent any data frame (e.g. an unused client
+// pre-opened socket). Partial uploads, disconnects, and unmetered reads return
+// false so they stay at WARN.
+func isOpenAIWSIdleFirstMessageTimeout(err error, dataStarted, metered bool) bool {
+	if !metered || dataStarted || err == nil {
+		return false
+	}
+	closeErr, ok := err.(*service.OpenAIWSClientCloseError)
+	return ok && closeErr != nil && closeErr.StatusCode() == coderws.StatusPolicyViolation && errors.Is(closeErr, context.DeadlineExceeded)
 }

@@ -20,6 +20,15 @@ import (
 
 const openAIWSFallbackReasonInvalidEncryptedContent = "invalid_encrypted_content"
 
+// Codex carries agent messages and function outputs in nested content
+// parts. Removing unrelated reasoning cannot repair either kind of item.
+func canRecoverOpenAIEncryptedReasoning(message string) bool {
+	message = strings.ToLower(message)
+	return !strings.Contains(message, "encrypted content for item amsg_") &&
+		!strings.Contains(message, "encrypted content for item fco_") &&
+		!strings.Contains(message, "encrypted function output content")
+}
+
 // openAIWSIngressSessionHashContextKey 在 gin context 中携带 ingress 会话哈希，
 // 供 HTTP bridge turn 内的 lineage 记录复用同一会话键。
 const openAIWSIngressSessionHashContextKey = "openai_ws_ingress_session_hash"

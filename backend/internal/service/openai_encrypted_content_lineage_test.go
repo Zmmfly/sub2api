@@ -9,6 +9,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCanRecoverOpenAIEncryptedReasoning(t *testing.T) {
+	require.True(t, canRecoverOpenAIEncryptedReasoning("The encrypted content could not be verified."))
+	require.True(t, canRecoverOpenAIEncryptedReasoning("The encrypted content for item rs_1 could not be verified."))
+	require.True(t, canRecoverOpenAIEncryptedReasoning("The encrypted content for item cmp_1 could not be verified."))
+	require.True(t, canRecoverOpenAIEncryptedReasoning("The encrypted content for item item_1 could not be verified."))
+	require.False(t, canRecoverOpenAIEncryptedReasoning("The encrypted content for item fco_1 could not be verified."))
+	require.False(t, canRecoverOpenAIEncryptedReasoning("Encrypted function output content could not be decrypted or decoded."))
+}
+
 func TestCollectOpenAIEncryptedContentDigestsRaw(t *testing.T) {
 	t.Parallel()
 

@@ -101,6 +101,12 @@ func TestOpenAIResponsesSealedFunctionCallRoundTrip(t *testing.T) {
 					body := rec.Body.Bytes()
 					if mode.streaming {
 						require.Contains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+						if shape == "item_done" {
+							// Codex dispatches the tool from output_item.done, before response.completed.
+							events := sseDataPayloads(string(body))
+							require.NotEmpty(t, events)
+							require.JSONEq(t, strings.TrimPrefix(frames[0], "data: "), events[0])
+						}
 						_, terminal, ok := extractOpenAISSETerminalEvent(string(body))
 						require.True(t, ok)
 						body = []byte(gjson.GetBytes(terminal, "response").Raw)
@@ -127,5 +133,46 @@ func TestOpenAIResponsesSealedFunctionCallRoundTrip(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestOpenAIResponsesAgentMessageRejectionPreservesReasoning(t *testing.T) {
+	const rejection = `{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content for item amsg_example could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed."}}`
+	body := []byte(`{
+		"model":"gpt-6.1-sol","store":false,"stream":true,"prompt_cache_key":"agent-replay",
+		"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"send_message",
+			"parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}],
+		"input":[
+			{"type":"reasoning","summary":[],"encrypted_content":"unrelated"},
+			{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[
+				{"type":"input_text","text":"Payload:\n"},{"type":"encrypted_content","encrypted_content":"opaque-task"}]}
+		]
+	}`)
+	for _, tc := range []struct {
+		name, firstError string
+		attempts         int
+	}{
+		{"explicit rejection", rejection, 1},
+		{"generic rejection then failed recovery", `{"error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}`, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, tc.firstError),
+				newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, rejection),
+			}}
+			svc := newOpenAIRejectedFieldTestService(upstream)
+			c := newOpenAIRejectedFieldTestContext(body)
+			c.Request.Header.Set("User-Agent", "Codex Desktop/0.174.0-alpha.17")
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			_, err := svc.Forward(context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), body)
+			require.ErrorContains(t, err, "amsg_example")
+			require.Equal(t, http.StatusBadRequest, c.Writer.Status())
+			require.Len(t, upstream.bodies, tc.attempts)
+			first := gjson.ParseBytes(upstream.bodies[0])
+			require.True(t, first.Get(`tools.#(name=="collaboration").tools.0.parameters.properties.message.encrypted`).Bool())
+			require.Equal(t, "opaque-task", first.Get(`input.#(type=="agent_message").content.1.encrypted_content`).String())
+			require.Equal(t, "unrelated", first.Get(`input.#(type=="reasoning").encrypted_content`).String())
+			require.False(t, svc.getOpenAIWSStateStore().HasAnySessionInvalidEncryptedContent())
+		})
 	}
 }

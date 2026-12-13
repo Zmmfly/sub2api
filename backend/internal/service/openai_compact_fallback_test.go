@@ -519,3 +519,51 @@ func TestOpenAIPassthroughCompactFallbackSecondStreamFailureUsesStandardErrorPat
 	require.Equal(t, proxy.URL(), upstream.lastProxyURL)
 	requireCompactEventsAttributedTo(t, events, proxy)
 }
+
+func TestGPT63CompactFallbackPersistentCeiling(t *testing.T) {
+	for _, route := range []string{"native", "passthrough"} {
+		for _, policy := range []string{ReasoningEffortOverLimitDeny, ReasoningEffortOverLimitDowngrade} {
+			t.Run(route+"/"+policy, func(t *testing.T) {
+				body := []byte(`{"model":"gpt-5.5","stream":true,"reasoning":{"effort":"disabled"},"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+				c := newOpenAICompactFallbackTestContext(t, "/v1/responses")
+				c.Request.Body = io.NopCloser(bytes.NewReader(body))
+				c.Request.Header.Set("Content-Type", "application/json")
+				MarkOpenAINativeCompactionV2(c)
+				account := &Account{
+					ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+					Extra:       map[string]any{"openai_passthrough": route == "passthrough"},
+				}
+				cfg := &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-6.3-astra"}}
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{
+					{
+						StatusCode: http.StatusNotFound,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"model_not_found","message":"model not found"}}`)),
+					},
+					{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(`data: {"type":"response.completed","response":{"id":"resp_compact","status":"completed","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n")),
+					},
+				}}
+				svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+				ctx := WithOpenAIReasoningEffortPolicy(context.Background(), "high", nil, policy)
+				result, err := svc.Forward(ctx, c, account, body)
+
+				if policy == ReasoningEffortOverLimitDeny {
+					require.Len(t, upstream.bodies, 1)
+					require.True(t, IsReasoningEffortPolicyDenied(err))
+					require.Equal(t, http.StatusForbidden, c.Writer.Status())
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, upstream.bodies, 2)
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.bodies[1], "model").String())
+				require.Equal(t, "high", gjson.GetBytes(upstream.bodies[1], "reasoning.effort").String())
+				require.NotNil(t, result.ReasoningEffort)
+				require.Equal(t, "high", *result.ReasoningEffort)
+			})
+		}
+	}
+}

@@ -950,10 +950,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			requestView = newOpenAIRequestView(body)
 		}
 	}
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
-		if IsReasoningEffortPolicyDenied(policyErr) {
-			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
-		}
+	policyModel := upstreamModel
+	if cappedBody, changed, policyErr := enforceOpenAIResponsesPersistentCeiling(ctx, c, account, policyModel, body); policyErr != nil {
 		return nil, policyErr
 	} else if changed {
 		body = cappedBody
@@ -1256,18 +1254,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, wsErr
 	}
 
-	reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
-	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
-	reasoningEffortValue := ""
-	if reasoningEffort != nil {
-		reasoningEffortValue = *reasoningEffort
-	}
-	firstOutputTimeout := time.Duration(0)
-	if reqStream && account.Platform == PlatformOpenAI {
-		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
-	}
-
 	httpInvalidEncryptedContentRetryTried := false
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
@@ -1277,6 +1263,29 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	for {
+		if upstreamModel != policyModel {
+			capped, changed, policyErr := enforceOpenAIResponsesPersistentCeiling(ctx, c, account, upstreamModel, body)
+			if policyErr != nil {
+				return nil, policyErr
+			}
+			if changed {
+				resetBodyView(capped)
+				reqBody = nil
+			}
+			policyModel = upstreamModel
+		}
+		reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
+		// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
+		reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
+		reasoningEffortValue := ""
+		if reasoningEffort != nil {
+			reasoningEffortValue = *reasoningEffort
+		}
+		firstOutputTimeout := time.Duration(0)
+		if reqStream && account.Platform == PlatformOpenAI {
+			firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
+		}
+
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		var headerGuard *openAIFirstOutputHeaderGuard

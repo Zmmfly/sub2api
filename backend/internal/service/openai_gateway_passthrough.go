@@ -260,10 +260,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if policyModel == "" {
 		policyModel = reqModel
 	}
-	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); ceilingErr != nil {
-		if IsReasoningEffortPolicyDenied(ceilingErr) {
-			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
-		}
+	if cappedBody, changed, ceilingErr := enforceOpenAIResponsesPersistentCeiling(ctx, c, account, policyModel, body); ceilingErr != nil {
 		return nil, ceilingErr
 	} else if changed {
 		body = cappedBody
@@ -373,6 +370,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
 			actualModel = reqModel
+		}
+		if actualModel != policyModel {
+			capped, _, policyErr := enforceOpenAIResponsesPersistentCeiling(ctx, c, account, actualModel, body)
+			if policyErr != nil {
+				return nil, policyErr
+			}
+			body = capped
+			policyModel = actualModel
+			reasoningEffort = extractOpenAIReasoningEffortFromBody(body, actualModel, reqModel)
 		}
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)

@@ -3226,6 +3226,16 @@ func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlocked
 	})
 }
 
+// Check the actual upstream model on both the initial request and compact
+// fallback. A retry can switch into GPT-6.3 after the original policy check.
+func enforceOpenAIResponsesPersistentCeiling(ctx context.Context, c *gin.Context, account *Account, model string, body []byte) ([]byte, bool, error) {
+	capped, changed, err := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, model, body)
+	if IsReasoningEffortPolicyDenied(err) {
+		writeOpenAIReasoningEffortPolicyDeniedResponse(c, err)
+	}
+	return capped, changed, err
+}
+
 // writeOpenAIReasoningEffortPolicyDeniedResponse writes a 403 JSON response
 // (or a Responses SSE failure event when compact/slot-wait keepalive already
 // committed HTTP 200 text/event-stream headers) for a request denied by the

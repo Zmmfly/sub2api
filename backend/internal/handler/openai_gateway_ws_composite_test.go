@@ -77,6 +77,39 @@ func TestOpenAIResponsesWebSocket_CompositeAlias(t *testing.T) {
 	}
 }
 
+func TestOpenAIResponsesWebSocket_CompositeGPT63PersistentCeiling(t *testing.T) {
+	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeDedicated} {
+		t.Run(mode, func(t *testing.T) {
+			group := compositeWSGroup("public-alias")
+			group.MaxReasoningEffort = "high"
+			group.ReasoningEffortMappings = []service.ReasoningEffortMapping{
+				{From: "low", To: "medium", MatchType: "exact", Model: "public-alias"},
+			}
+			group.MaxReasoningEffortOverLimit = service.ReasoningEffortOverLimitDowngrade
+			got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				group:             group,
+				ingressMode:       mode,
+				compositeResolver: compositeWSResolver(service.PlatformOpenAI, service.CompositeRouteEndpointResponses, "gpt-6.3-astra"),
+				firstPayload:      `{"type":"response.create","model":"public-alias","temperature":0.4,"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
+				secondPayload:     `{"type":"response.create","temperature":0.4,"reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`,
+			})
+			require.Len(t, got.upstreamPayloads, 2)
+			for i, payload := range got.upstreamPayloads {
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(payload, "model").String())
+				require.False(t, gjson.GetBytes(payload, "temperature").Exists())
+				require.Equal(t, "public-alias", got.logs[i].RequestedModel)
+			}
+			first, second := got.upstreamPayloads[0], got.upstreamPayloads[1]
+			require.False(t, gjson.GetBytes(first, "reasoning.experimental.persistent").Exists())
+			require.Equal(t, "high", gjson.GetBytes(first, "reasoning.effort").String())
+			require.Equal(t, "medium", gjson.GetBytes(first, "input.0.reasoning.effort").String())
+			require.Equal(t, "low", gjson.GetBytes(second, "reasoning.effort").String())
+			require.Equal(t, "high", gjson.GetBytes(second, "input.1.reasoning.effort").String())
+			require.Equal(t, "max", gjson.GetBytes(second, "input.0.reasoning.effort").String())
+		})
+	}
+}
+
 func TestOpenAIResponsesWebSocket_CompositeRouteRejections(t *testing.T) {
 	for _, tc := range []struct {
 		name, platform, endpoint, model, reason string

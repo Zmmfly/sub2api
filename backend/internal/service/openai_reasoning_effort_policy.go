@@ -533,9 +533,15 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	if len(body) == 0 || (!hasMax && (gpt63PersistentOnly || len(mappings) == 0)) {
 		return body, false, nil
 	}
+	// Mappings match the client-facing name. Persistent mode can also be
+	// selected by an alias or an inherited WebSocket session model.
 	requestModel := strings.TrimSpace(modelOverride)
-	if requestModel == "" {
-		requestModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	mappingModel := ""
+	if !gpt63PersistentOnly {
+		mappingModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
+		if openai.GPT63ModelID(requestModel) == "" {
+			requestModel = mappingModel
+		}
 	}
 	if gpt63PersistentOnly && openai.GPT63ModelID(requestModel) == "" {
 		return body, false, nil
@@ -546,7 +552,7 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	evaluateEffort := func(original string) (string, bool, error) {
 		effective := original
 		if !gpt63PersistentOnly {
-			mappedVal, mapped := mapReasoningEffort(original, mappings, requestModel)
+			mappedVal, mapped := mapReasoningEffort(original, mappings, mappingModel)
 			effective = mappedVal
 			if mapped && isReasoningEffortMappingDeny(effective) {
 				requested := normalizeReasoningEffortMappingSource(original)
@@ -679,11 +685,11 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	return result, changed, nil
 }
 
-func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHooks) ([]byte, error) {
+func applyOpenAIWSReasoningEffortPolicy(payload []byte, upstreamModel string, hooks *OpenAIWSIngressHooks) ([]byte, error) {
 	if hooks == nil || (hooks.MaxReasoningEffort == "" && len(hooks.ReasoningEffortMappings) == 0) {
 		return payload, nil
 	}
-	capped, changed, err := ApplyOpenAIReasoningEffortPolicy(payload, hooks.MaxReasoningEffort, hooks.ReasoningEffortMappings, hooks.MaxReasoningEffortOverLimit)
+	capped, changed, err := applyReasoningEffortPolicy(payload, upstreamModel, hooks.MaxReasoningEffort, hooks.ReasoningEffortMappings, hooks.MaxReasoningEffortOverLimit, false)
 	if err != nil {
 		return payload, err
 	}
